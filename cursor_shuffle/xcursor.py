@@ -18,11 +18,19 @@ from pathlib import Path
 
 from PySide6.QtGui import QIcon, QImage, QPixmap
 
+from . import APP_ID
+
 IS_FLATPAK = Path("/.flatpak-info").exists()
 HOME = Path.home()
 LEGACY_USER_THEMES = HOME / ".icons"
 if IS_FLATPAK:
-    LOCAL_SHARE_THEMES = HOME / ".local" / "share" / "icons"
+    # Inside the sandbox $XDG_DATA_HOME is ~/.var/app/<id>/data; Flatpak
+    # bind-mounts the host's xdg-data/icons there (--filesystem=xdg-data/icons).
+    _XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME", "")
+    if _XDG_DATA_HOME.startswith("/"):
+        LOCAL_SHARE_THEMES = Path(_XDG_DATA_HOME) / "icons"
+    else:
+        LOCAL_SHARE_THEMES = HOME / ".var" / "app" / APP_ID / "data" / "icons"
 else:
     XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
     LOCAL_SHARE_THEMES = XDG_DATA_HOME / "icons"
@@ -44,7 +52,7 @@ def get_user_theme_dirs() -> tuple[Path, ...]:
 
 def get_system_theme_dirs() -> tuple[Path, ...]:
     if IS_FLATPAK:
-        return (Path("/run/host/usr/share/icons"), Path("/run/host/usr/local/share/icons"))
+        return (Path("/run/host/share/icons"), Path("/run/host/user-share/icons"))
     return (Path("/usr/share/icons"), Path("/usr/local/share/icons"))
 
 

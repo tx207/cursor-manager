@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QSystemTrayIcon
 
 from . import APP_ID, APP_NAME
 from .gnome_cursor_theme import ensure_scalable_cursor_theme
+from .i18n import tr
 from .xcursor import IS_FLATPAK, LOCAL_SHARE_THEMES, get_user_theme_dirs, scan_themes
 
 IPC_SERVER_NAME = f"cursor-shuffle-{getpass.getuser()}"
@@ -29,13 +30,29 @@ GNOME_CUSTOM_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybin
 GNOME_CUSTOM_SLOT = f"{GNOME_CUSTOM_BASE}/cursor-shuffle-random/"
 
 
+_DCONF_GIO_MODULE_PATHS = (
+    "/app/lib/gio/modules/libdconfsettings.so",
+    "/app/lib/x86_64-linux-gnu/gio/modules/libdconfsettings.so",
+    "/app/lib/aarch64-linux-gnu/gio/modules/libdconfsettings.so",
+)
+
+
+def _flatpak_dconf_module_available() -> bool:
+    return any(Path(p).is_file() for p in _DCONF_GIO_MODULE_PATHS)
+
+
 def run(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
     env = os.environ.copy()
-    if IS_FLATPAK and args and Path(args[0]).name == "gsettings":
-        if not Path("/app/lib/gio/modules/libdconfsettings.so").is_file():
-            return False, "Thiếu GSettings dconf backend trong Flatpak."
-        env["GSETTINGS_BACKEND"] = "dconf"
-        env["XDG_CONFIG_HOME"] = str(HOME / ".config")
+    if IS_FLATPAK and args:
+        exe = Path(args[0]).name
+        if exe == "gsettings":
+            env["GSETTINGS_BACKEND"] = "dconf"
+            env["XDG_CONFIG_HOME"] = str(HOME / ".config")
+            if not _flatpak_dconf_module_available():
+                return False, tr("msg_flatpak_dconf_missing")
+        elif exe == "dconf":
+            # Reads/writes the host dconf database mounted at ~/.config/dconf.
+            env["XDG_CONFIG_HOME"] = str(HOME / ".config")
     try:
         p = subprocess.run(args, text=True, capture_output=True, timeout=timeout, env=env)
         return p.returncode == 0, (p.stdout + p.stderr).strip()
@@ -84,7 +101,7 @@ def detect_gnome_tray_support() -> tuple[bool, str]:
     de_name, _ = session_display_info()
     if de_name != "GNOME":
         avail = QSystemTrayIcon.isSystemTrayAvailable()
-        return avail, "Khay hệ thống khả dụng" if avail else "Không phát hiện khay hệ thống"
+        return avail, tr("tray_available") if avail else tr("tray_unavailable")
 
     if shutil.which("gdbus"):
         ok, out = run(
@@ -103,14 +120,14 @@ def detect_gnome_tray_support() -> tuple[bool, str]:
             timeout=2.0,
         )
         if ok and "true" in out.lower():
-            return True, "GNOME AppIndicator đang hoạt động"
+            return True, tr("tray_gnome_indicator_active")
 
     if shutil.which("gsettings"):
         ok, out = run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"], timeout=2.0)
         if ok and ("appindicator" in out.lower() or "tray" in out.lower()):
-            return True, "Extension khay hệ thống GNOME đã bật"
+            return True, tr("tray_gnome_extension_enabled")
 
-    return False, "GNOME mặc định ẩn khay hệ thống (chưa bật extension AppIndicator)"
+    return False, tr("tray_gnome_hidden")
 
 
 def update_ini_section(target: Path, section_header: str, updates: dict[str, str]) -> None:
@@ -138,6 +155,10 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
     errors: list[str] = []
     env = desktop_environment()
 
+    config_root = XDG_CONFIG_HOME
+    is_kde = "kde" in env or "plasma" in env
+    is_xfce = "xfce" in env
+
     # 1. GNOME / Cinnamon / MATE via gsettings (works inside Flatpak with ca.desrt.dconf permission)
     if any(de in env for de in ("gnome", "cinnamon", "mate")) or shutil.which("gsettings"):
         if "gnome" in env:
@@ -155,8 +176,14 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
                 if not compatible:
                     errors.append(message)
 
-        ok1, msg1 = run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", theme_id])
-        ok2, msg2 = run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", str(int(size))])
+        if IS_FLATPAK and shutil.which("dconf"):
+            # dconf CLI needs no GSettings schema (the KDE runtime ships none)
+            # and talks to the host ca.desrt.dconf service through the portal.
+            ok1, msg1 = run(["dconf", "write", "/org/gnome/desktop/interface/cursor-theme", f"'{theme_id}'"])
+            ok2, msg2 = run(["dconf", "write", "/org/gnome/desktop/interface/cursor-size", str(int(size))])
+        else:
+            ok1, msg1 = run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", theme_id])
+            ok2, msg2 = run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", str(int(size))])
         if ok1 or ok2:
             ok_any = True
         if not ok1 and msg1:
@@ -166,7 +193,7 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
 
     # 2. GTK 3 & GTK 4 settings.ini (essential for Flatpak & standalone GTK apps)
     for gtk_ver in ("gtk-3.0", "gtk-4.0"):
-        gtk_ini = XDG_CONFIG_HOME / gtk_ver / "settings.ini"
+        gtk_ini = config_root / gtk_ver / "settings.ini"
         try:
             if gtk_ini.exists() or "gnome" in env or IS_FLATPAK:
                 update_ini_section(
@@ -181,52 +208,61 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
         except OSError as e:
             errors.append(f"{gtk_ver}: {e}")
 
-    # 3. XFCE
-    if "xfce" in env or shutil.which("xfconf-query"):
-        for prop, val, typ in (
-            ("/Gtk/CursorThemeName", theme_id, "string"),
-            ("/Gtk/CursorThemeSize", str(int(size)), "int"),
-        ):
-            ok, msg = run(["xfconf-query", "-c", "xsettings", "-p", prop, "-s", val])
-            if not ok:
-                ok, msg = run(
-                    ["xfconf-query", "-c", "xsettings", "-p", prop, "--create", "-t", typ, "-s", val]
+    # 3. XFCE (host-only tooling: unavailable inside the Flatpak sandbox)
+    if is_xfce or shutil.which("xfconf-query"):
+        if IS_FLATPAK:
+            errors.append(tr("backend_flatpak_unsupported", de="XFCE"))
+        else:
+            for prop, val, typ in (
+                ("/Gtk/CursorThemeName", theme_id, "string"),
+                ("/Gtk/CursorThemeSize", str(int(size)), "int"),
+            ):
+                ok, msg = run(["xfconf-query", "-c", "xsettings", "-p", prop, "-s", val])
+                if not ok:
+                    ok, msg = run(
+                        ["xfconf-query", "-c", "xsettings", "-p", prop, "--create", "-t", typ, "-s", val]
+                    )
+                if ok:
+                    ok_any = True
+                elif msg:
+                    errors.append(f"xfconf {prop}: {msg}")
+
+    # 4. KDE Plasma (config files + KWin reload are host-only: unavailable in Flatpak)
+    if is_kde or shutil.which("plasma-apply-cursortheme"):
+        if IS_FLATPAK:
+            errors.append(tr("backend_flatpak_unsupported", de="KDE Plasma"))
+        else:
+            if shutil.which("plasma-apply-cursortheme"):
+                ok, msg = run(["plasma-apply-cursortheme", theme_id, "-s", str(int(size))])
+                if ok:
+                    ok_any = True
+                elif msg:
+                    errors.append(f"plasma-apply-cursortheme: {msg}")
+            try:
+                update_ini_section(config_root / "kdeglobals", "[Icons]", {"Theme": theme_id})
+                update_ini_section(
+                    config_root / "kcminputrc",
+                    "[Mouse]",
+                    {"cursorTheme": theme_id, "cursorSize": str(int(size))},
                 )
-            if ok:
                 ok_any = True
-            elif msg:
-                errors.append(f"xfconf {prop}: {msg}")
+                for qdbus_bin in ("qdbus6", "qdbus"):
+                    if shutil.which(qdbus_bin):
+                        run([qdbus_bin, "org.kde.KWin", "/KWin", "reconfigure"])
+                        break
+            except OSError as e:
+                errors.append(f"KDE config: {e}")
 
-    # 4. KDE Plasma
-    if "kde" in env or "plasma" in env or shutil.which("plasma-apply-cursortheme"):
-        if shutil.which("plasma-apply-cursortheme"):
-            ok, msg = run(["plasma-apply-cursortheme", theme_id, "-s", str(int(size))])
-            if ok:
-                ok_any = True
-            elif msg:
-                errors.append(f"plasma-apply-cursortheme: {msg}")
-        try:
-            update_ini_section(XDG_CONFIG_HOME / "kdeglobals", "[Icons]", {"Theme": theme_id})
-            update_ini_section(
-                XDG_CONFIG_HOME / "kcminputrc",
-                "[Mouse]",
-                {"cursorTheme": theme_id, "cursorSize": str(int(size))},
-            )
-            ok_any = True
-            for qdbus_bin in ("qdbus6", "qdbus"):
-                if shutil.which(qdbus_bin):
-                    run([qdbus_bin, "org.kde.KWin", "/KWin", "reconfigure"])
-                    break
-        except OSError as e:
-            errors.append(f"KDE config: {e}")
-
-    # 5. Hyprland
+    # 5. Hyprland (host-only tooling)
     if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        ok, msg = run(["hyprctl", "setcursor", theme_id, str(int(size))])
-        if ok:
-            ok_any = True
-        elif msg:
-            errors.append(f"hyprctl: {msg}")
+        if IS_FLATPAK:
+            errors.append(tr("backend_flatpak_unsupported", de="Hyprland"))
+        else:
+            ok, msg = run(["hyprctl", "setcursor", theme_id, str(int(size))])
+            if ok:
+                ok_any = True
+            elif msg:
+                errors.append(f"hyprctl: {msg}")
 
     # 6. Standard Xcursor default fallbacks in the user icon directories
     for base_dir in get_user_theme_dirs():
@@ -236,18 +272,20 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
         except OSError as e:
             errors.append(f"{base_dir}/default: {e}")
 
-    # 7. Xresources fallback for X11 / XWayland clients
-    try:
-        xr = HOME / ".Xresources"
-        old = xr.read_text(errors="replace") if xr.exists() else ""
-        rows = [x for x in old.splitlines() if not x.startswith(("Xcursor.theme:", "Xcursor.size:"))]
-        rows += [f"Xcursor.theme: {theme_id}", f"Xcursor.size: {int(size)}"]
-        xr.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        if shutil.which("xrdb") and os.environ.get("DISPLAY"):
-            run(["xrdb", "-merge", str(xr)])
-        ok_any = True
-    except OSError as e:
-        errors.append(f"Xresources: {e}")
+    # 7. Xresources fallback for X11 / XWayland clients (skipped inside Flatpak: no home access)
+    if not IS_FLATPAK:
+        try:
+            xr = HOME / ".Xresources"
+            old = xr.read_text(errors="replace") if xr.exists() else ""
+            rows = [x for x in old.splitlines() if not x.startswith(("Xcursor.theme:", "Xcursor.size:"))]
+            rows += [f"Xcursor.theme: {theme_id}", f"Xcursor.size: {int(size)}"]
+            xr.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            if shutil.which("xrdb") and os.environ.get("DISPLAY"):
+                run(["xrdb", "-merge", str(xr)])
+            ok_any = True
+        except OSError as e:
+            errors.append(f"Xresources: {e}")
+
 
     os.environ["XCURSOR_THEME"] = theme_id
     os.environ["XCURSOR_SIZE"] = str(int(size))
@@ -278,11 +316,11 @@ def register_gnome_custom_shortcut(
     accel: str = "<Primary><Alt>r", entry_script: Path | None = None
 ) -> tuple[bool, str]:
     if not shutil.which("gsettings"):
-        return False, "Không tìm thấy lệnh gsettings trên hệ thống."
+        return False, tr("gnome_gsettings_missing")
 
     ok, raw = run(["gsettings", "get", GNOME_MEDIA_SCHEMA, "custom-keybindings"])
     if not ok:
-        return False, f"Không đọc được cấu hình phím tắt GNOME: {raw}"
+        return False, tr("gnome_shortcut_read_failed", detail=raw)
 
     cleaned = raw.strip()
     if cleaned.startswith("@as "):
@@ -297,26 +335,26 @@ def register_gnome_custom_shortcut(
         formatted_list = "[" + ", ".join(f"'{p}'" for p in paths) + "]"
         ok_set, err_set = run(["gsettings", "set", GNOME_MEDIA_SCHEMA, "custom-keybindings", formatted_list])
         if not ok_set:
-            return False, f"Không cập nhật được danh sách phím tắt GNOME: {err_set}"
+            return False, tr("gnome_shortcut_update_failed", detail=err_set)
 
     item_schema = f"{GNOME_MEDIA_SCHEMA}.custom-keybinding:{GNOME_CUSTOM_SLOT}"
     cmd = build_cli_command("--random", entry_script=entry_script)
 
     for key, val in (
-        ("name", "Cursor Shuffle: Đổi con trỏ ngẫu nhiên"),
+        ("name", tr("gnome_shortcut_name")),
         ("command", cmd),
         ("binding", accel),
     ):
         ok_k, err_k = run(["gsettings", "set", item_schema, key, val])
         if not ok_k:
-            return False, f"Lỗi thiết lập {key}: {err_k}"
+            return False, tr("gnome_shortcut_key_failed", key=key, detail=err_k)
 
-    return True, f"Đã đăng ký phím tắt hệ thống GNOME ({accel}) → {cmd}"
+    return True, tr("gnome_shortcut_registered", accel=accel, cmd=cmd)
 
 
 def unregister_gnome_custom_shortcut() -> tuple[bool, str]:
     if not shutil.which("gsettings"):
-        return False, "Không tìm thấy lệnh gsettings."
+        return False, tr("gnome_gsettings_missing")
     ok, raw = run(["gsettings", "get", GNOME_MEDIA_SCHEMA, "custom-keybindings"])
     if not ok:
         return False, raw
@@ -334,38 +372,50 @@ def unregister_gnome_custom_shortcut() -> tuple[bool, str]:
         run(["gsettings", "reset", item_schema, key])
     if not ok_set:
         return False, err_set
-    return True, "Đã gỡ phím tắt toàn cục khỏi GNOME Settings."
+    return True, tr("gnome_shortcut_removed")
 
 
 # --- 2-Way XDG Autostart & Background Portal ---
+def _flatpak_autostart_portal(enable: bool) -> tuple[bool, str]:
+    """Request background/autostart through the XDG Background portal (QtDBus)."""
+    try:
+        from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage
+    except ImportError:
+        return False, tr("autostart_gdbus_missing")
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return False, tr("autostart_portal_error", detail="D-Bus session bus unavailable")
+    message = QDBusMessage.createMethodCall(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Background",
+        "RequestBackground",
+    )
+    message.setArguments(
+        [
+            "",
+            {
+                "reason": "Rotate Xcursor themes in background",
+                "autostart": bool(enable),
+                "commandline": ["cursor-shuffle", "--background"],
+            },
+        ]
+    )
+    reply = bus.call(message, QDBus.CallMode.Block, 5000)
+    if reply.type() == QDBusMessage.MessageType.ErrorMessage:
+        return False, tr("autostart_portal_error", detail="; ".join(str(a) for a in reply.arguments()))
+    return True, tr("autostart_portal_sent")
+
+
 def is_autostart_enabled() -> bool:
-    if IS_FLATPAK:
-        return False
     return AUTOSTART_FILE.is_file()
 
 
 def set_autostart_enabled(enabled: bool, entry_script: Path | None = None) -> tuple[bool, str]:
     if IS_FLATPAK:
-        if not shutil.which("gdbus"):
-            return False, "Không tìm thấy gdbus để gọi XDG Background Portal."
-        autostart_val = "true" if enabled else "false"
-        ok, out = run(
-            [
-                "gdbus",
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.portal.Desktop",
-                "--object-path",
-                "/org/freedesktop/portal/desktop",
-                "--method",
-                "org.freedesktop.portal.Background.RequestBackground",
-                "",
-                f"{{'reason': <'Rotate Xcursor themes in background'>, 'autostart': <{autostart_val}>, 'commandline': <['cursor-shuffle', '--background']>}}",
-            ],
-            timeout=5.0,
-        )
-        return ok, out if not ok else "Đã gửi yêu cầu chạy nền tới XDG Background Portal."
+        # The portal writes the host's ~/.config/autostart/<app-id>.desktop, exposed
+        # inside the sandbox through --filesystem=xdg-config/autostart.
+        return _flatpak_autostart_portal(enabled)
 
     try:
         if enabled:
@@ -382,11 +432,11 @@ def set_autostart_enabled(enabled: bool, entry_script: Path | None = None) -> tu
                 "X-GNOME-Autostart-enabled=true\n"
             )
             AUTOSTART_FILE.write_text(content, encoding="utf-8")
-            return True, f"Đã tạo tệp tự khởi động: {AUTOSTART_FILE}"
+            return True, tr("autostart_file_created", path=AUTOSTART_FILE)
         else:
             if AUTOSTART_FILE.exists():
                 AUTOSTART_FILE.unlink()
-            return True, "Đã tắt tự khởi động cùng GNOME."
+            return True, tr("autostart_disabled")
     except OSError as e:
         return False, str(e)
 
@@ -400,7 +450,7 @@ def is_desktop_launcher_installed() -> bool:
 
 def set_desktop_launcher_installed(enabled: bool, entry_script: Path | None = None) -> tuple[bool, str]:
     if IS_FLATPAK:
-        return True, "Launcher đã được Flatpak quản lý tự động."
+        return True, tr("launcher_flatpak_managed")
     try:
         if enabled:
             USER_APP_DESKTOP.parent.mkdir(parents=True, exist_ok=True)
@@ -426,11 +476,11 @@ def set_desktop_launcher_installed(enabled: bool, entry_script: Path | None = No
             USER_APP_DESKTOP.write_text(content, encoding="utf-8")
             if shutil.which("update-desktop-database"):
                 run(["update-desktop-database", str(USER_APP_DESKTOP.parent)], timeout=2.0)
-            return True, f"Đã cài Launcher vào {USER_APP_DESKTOP}"
+            return True, tr("launcher_installed", path=USER_APP_DESKTOP)
         else:
             if USER_APP_DESKTOP.exists():
                 USER_APP_DESKTOP.unlink()
-            return True, "Đã gỡ Launcher khỏi GNOME App Grid."
+            return True, tr("launcher_removed")
     except OSError as e:
         return False, str(e)
 
@@ -446,12 +496,12 @@ def is_flatpak_cursor_override_enabled() -> bool:
     ok, out = run(["flatpak", "override", "--user", "--show"], timeout=3.0)
     if not ok:
         return False
-    return ".icons" in out
+    return "xdg-data/icons:ro" in out or "~/.icons:ro" in out
 
 
 def set_flatpak_cursor_override(enabled: bool) -> tuple[bool, str]:
     if not is_flatpak_override_supported():
-        return False, "Lệnh flatpak không khả dụng trong môi trường hiện tại."
+        return False, tr("flatpak_cli_missing")
     if enabled:
         ok, out = run(
             [
@@ -459,12 +509,13 @@ def set_flatpak_cursor_override(enabled: bool) -> tuple[bool, str]:
                 "override",
                 "--user",
                 "--filesystem=~/.icons:ro",
+                "--filesystem=xdg-data/icons:ro",
                 "--filesystem=xdg-config/gtk-3.0:ro",
                 "--filesystem=xdg-config/gtk-4.0:ro",
             ],
             timeout=5.0,
         )
-        return ok, "Đã cấp quyền đọc ~/.icons & GTK config cho các ứng dụng Flatpak." if ok else out
+        return ok, tr("flatpak_override_granted") if ok else out
     else:
         ok, out = run(
             [
@@ -472,12 +523,13 @@ def set_flatpak_cursor_override(enabled: bool) -> tuple[bool, str]:
                 "override",
                 "--user",
                 "--nofilesystem=~/.icons",
+                "--nofilesystem=xdg-data/icons",
                 "--nofilesystem=xdg-config/gtk-3.0",
                 "--nofilesystem=xdg-config/gtk-4.0",
             ],
             timeout=5.0,
         )
-        return ok, "Đã thu hồi override thư mục con trỏ của Flatpak." if ok else out
+        return ok, tr("flatpak_override_revoked") if ok else out
 
 
 def send_ipc_command(command: str, timeout_ms: int = 350) -> tuple[bool, str]:

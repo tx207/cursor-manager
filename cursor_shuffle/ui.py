@@ -1,6 +1,7 @@
 """Minimalist Dark PySide6 GUI for Cursor Shuffle."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -74,7 +75,9 @@ from PySide6.QtWidgets import (
 
 from . import APP_ID, APP_NAME, APP_VERSION
 from .archive_safe import export_theme_zip, extract_themes_safely, validate_internal_symlinks
-from .i18n import Translator
+from .backup import BACKUP_VERSION, create_backup, inspect_backup, restore_backup
+from .distro_info import distro_label, distro_setup_key
+from .i18n import Translator, set_default_language
 from .platform_backend import (
     IPC_SERVER_NAME,
     apply_theme,
@@ -114,6 +117,7 @@ from .randomizer import (
     save_settings_file,
 )
 from .windows_cursor import (
+    WIN2XCUR_DISTRO_IDS,
     WIN2XCUR_SETUP_COMMANDS,
     WindowsImportCancelled,
     build_windows_theme,
@@ -824,11 +828,10 @@ class Win2xcurSetupDialog(QDialog):
     """In-app guide to install win2xcur (one-time prerequisite).
 
     Shows per-distro two-step install commands (system ImageMagick/pipx,
-    then ``pipx install win2xcur``) with copy buttons, plus a Re-check
-    button that rescans the known win2xcur locations immediately — so the
-    user never has to restart Cursor Shuffle after installing in a terminal.
-    On success ``win2xcur_path`` holds the found executable and the dialog
-    can be accepted via the Continue button.
+    then ``pipx install win2xcur``) with copy buttons, a Browse button for an
+    already-installed binary, plus a Re-check button that rescans the known
+    win2xcur locations immediately. On success ``win2xcur_path`` holds the
+    executable and the dialog can be accepted via Continue.
     """
 
     def __init__(self, parent=None, i18n: Translator | None = None, error_detail: str | None = None):
@@ -847,6 +850,12 @@ class Win2xcurSetupDialog(QDialog):
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
+        if IS_FLATPAK:
+            flatpak_note = QLabel(self.i18n.tr("win2xcur_flatpak_unsupported"))
+            flatpak_note.setWordWrap(True)
+            flatpak_note.setStyleSheet("color: #d8b46c;")
+            layout.addWidget(flatpak_note)
+
         self._error_lbl: QLabel | None = None
         if error_detail:
             self._error_lbl = QLabel(error_detail)
@@ -858,8 +867,12 @@ class Win2xcurSetupDialog(QDialog):
         distro_row.setSpacing(8)
         distro_row.addWidget(QLabel(self.i18n.tr("win2xcur_lbl_distro")))
         self.distro_combo = QComboBox()
-        for distro_id in ("debian", "fedora", "arch"):
+        for distro_id in WIN2XCUR_DISTRO_IDS:
             self.distro_combo.addItem(self.i18n.tr(f"distro_{distro_id}"), distro_id)
+        detected = distro_setup_key()
+        detected_idx = self.distro_combo.findData(detected)
+        if detected_idx >= 0:
+            self.distro_combo.setCurrentIndex(detected_idx)
         self.distro_combo.currentIndexChanged.connect(self._update_commands)
         distro_row.addWidget(self.distro_combo, 1)
         layout.addLayout(distro_row)
@@ -882,7 +895,10 @@ class Win2xcurSetupDialog(QDialog):
         row2 = QHBoxLayout()
         self.copy2_btn = QPushButton(self.i18n.tr("win2xcur_copy"))
         self.copy2_btn.clicked.connect(lambda _c=False: self._copy(self.step2_edit))
+        self.browse_btn = QPushButton(self.i18n.tr("win2xcur_browse"))
+        self.browse_btn.clicked.connect(self._browse)
         row2.addStretch()
+        row2.addWidget(self.browse_btn)
         row2.addWidget(self.copy2_btn)
         layout.addLayout(row2)
 
@@ -926,14 +942,32 @@ class Win2xcurSetupDialog(QDialog):
         QApplication.clipboard().setText(edit.toPlainText())
         self.status_lbl.setText(self.i18n.tr("win2xcur_copied"))
 
+    def _accept_path(self, path: Path, status_key: str) -> None:
+        self.win2xcur_path = path
+        self.status_lbl.setText(self.i18n.tr(status_key, path=str(path)))
+        self.status_lbl.setStyleSheet("color: #54b882; font-weight: 600;")
+        self.continue_btn.setEnabled(True)
+
+    def _browse(self) -> None:
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self, self.i18n.tr("win2xcur_browse_title"), str(Path.home() / ".local" / "bin"), "All files (*)"
+        )
+        if not chosen:
+            return
+        candidate = Path(chosen).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            self._accept_path(candidate, "win2xcur_found")
+            return
+        self.win2xcur_path = None
+        self.continue_btn.setEnabled(False)
+        self.status_lbl.setText(self.i18n.tr("win2xcur_browse_invalid"))
+        self.status_lbl.setStyleSheet("color: #d8b46c;")
+
     def recheck(self) -> bool:
         """Rescan win2xcur locations now; unlock Continue when found."""
         found = find_win2xcur()
         if found is not None:
-            self.win2xcur_path = found
-            self.status_lbl.setText(self.i18n.tr("win2xcur_found", path=str(found)))
-            self.status_lbl.setStyleSheet("color: #54b882; font-weight: 600;")
-            self.continue_btn.setEnabled(True)
+            self._accept_path(found, "win2xcur_found")
             return True
         self.win2xcur_path = None
         self.continue_btn.setEnabled(False)
@@ -1625,6 +1659,7 @@ class MainWindow(QMainWindow):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self.settings = load_settings_file()
         self.i18n = Translator(self.settings.get("language", "auto"))
+        set_default_language(self.settings.get("language", "auto"))
 
         self.setWindowTitle(APP_NAME)
         self.resize(1140, 760)
@@ -1817,8 +1852,7 @@ class MainWindow(QMainWindow):
     def _run_background_with_progress(self, title: str, fn, on_done, on_cancelled=None, on_failed=None):
         task = _BackgroundTask(fn, self)
         self._background_tasks.append(task)
-        is_vi = getattr(self.i18n, "lang", "en") == "vi"
-        dialog = QProgressDialog(title, "Huỷ" if is_vi else "Cancel", 0, 100, self)
+        dialog = QProgressDialog(title, self.tr_key("btn_cancel"), 0, 100, self)
         dialog.setWindowTitle(title)
         dialog.setModal(True)
         dialog.setMinimumDuration(0)
@@ -2163,6 +2197,13 @@ class MainWindow(QMainWindow):
         import_menu.addSeparator()
         import_menu.addAction(act_import_windows_zip)
         import_menu.addAction(act_import_windows_folder)
+        import_menu.addSeparator()
+        act_backup_create = QAction(self.tr_key("act_backup_create"), self)
+        act_backup_create.triggered.connect(self.create_backup_archive)
+        act_backup_restore = QAction(self.tr_key("act_backup_restore"), self)
+        act_backup_restore.triggered.connect(self.restore_backup_archive)
+        import_menu.addAction(act_backup_create)
+        import_menu.addAction(act_backup_restore)
         import_menu.addSeparator()
         act_blz_guide = QAction(self.tr_key("blz_guide_menu"), self)
         act_blz_guide.triggered.connect(lambda _checked=False: self.show_blz_guide())
@@ -2618,17 +2659,21 @@ class MainWindow(QMainWindow):
         hero_vbox.addWidget(sub_about)
         al.addWidget(hero)
 
-        al.addWidget(_make_section_title("Environment & Sandbox Diagnostics"))
+        al.addWidget(_make_section_title(self.tr_key("about_diag_title")))
         diag_box = _make_card()
         df = QFormLayout(diag_box)
         df.setContentsMargins(18, 16, 18, 16)
         df.setSpacing(10)
-        df.addRow("Desktop / Session:", QLabel(f"{self.de_name} ({self.display_proto})"))
-        df.addRow("Flatpak Sandbox:", QLabel("Active (/.flatpak-info)" if IS_FLATPAK else "Host / Native"))
-        df.addRow("System Tray:", QLabel(self.tray_status_msg))
-        df.addRow("User Theme Dirs:", QLabel(", ".join(str(path) for path in get_user_theme_dirs())))
-        df.addRow("System Theme Dirs:", QLabel(", ".join(str(p) for p in get_system_theme_dirs())))
-        df.addRow("Config File:", QLabel(str(CONFIG_FILE)))
+        df.addRow(self.tr_key("about_diag_distro"), QLabel(distro_label()))
+        df.addRow(self.tr_key("about_diag_desktop"), QLabel(f"{self.de_name} ({self.display_proto})"))
+        df.addRow(
+            self.tr_key("about_diag_flatpak"),
+            QLabel(self.tr_key("about_flatpak_active") if IS_FLATPAK else self.tr_key("about_host_native")),
+        )
+        df.addRow(self.tr_key("about_diag_tray"), QLabel(self.tray_status_msg))
+        df.addRow(self.tr_key("about_diag_user_dirs"), QLabel(", ".join(str(path) for path in get_user_theme_dirs())))
+        df.addRow(self.tr_key("about_diag_system_dirs"), QLabel(", ".join(str(p) for p in get_system_theme_dirs())))
+        df.addRow(self.tr_key("about_diag_config"), QLabel(str(CONFIG_FILE)))
         al.addWidget(diag_box)
 
         how_row = QHBoxLayout()
@@ -2927,7 +2972,7 @@ class MainWindow(QMainWindow):
         self.settings["shuffle_click_counter"] = 0
         self.save_settings()
         self._update_status_indicator()
-        self.show_toast("Shuffle Bag reshuffled. / Đã xáo lại túi Shuffle.", kind="info", timeout_ms=3000)
+        self.show_toast(self.tr_key("toast_bag_reshuffled"), kind="info", timeout_ms=3000)
 
     # --- Pinned roles: one fixed pack per cursor function ---
     def _rebuild_pin_combos(self) -> None:
@@ -3138,7 +3183,7 @@ class MainWindow(QMainWindow):
         self._scan_running = True
         self._pending_refresh_after = after
         if hasattr(self, "status_left_lbl"):
-            self.status_left_lbl.setText("… scanning theme library …")
+            self.status_left_lbl.setText(self.tr_key("status_scanning"))
         task = _BackgroundTask(lambda _progress: scan_themes(), self)
         self._background_tasks.append(task)
 
@@ -3156,7 +3201,7 @@ class MainWindow(QMainWindow):
             self._pending_refresh_after = None
             if task in self._background_tasks:
                 self._background_tasks.remove(task)
-            self.statusBar().showMessage(f"Theme scan failed: {message}", 6000)
+            self.statusBar().showMessage(self.tr_key("toast_scan_failed", message=message), 6000)
 
         task.succeeded.connect(_done)
         task.failed.connect(_failed)
@@ -3324,13 +3369,23 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, t["name"], f"{line1}\n{line2}{comment_block}")
 
     def _show_how_it_works_dialog(self) -> None:
+        apply_line = self.tr_key(
+            "how_works_apply_dconf" if IS_FLATPAK else "how_works_apply"
+        )
+        import_line = self.tr_key(
+            "how_works_import_flatpak" if IS_FLATPAK else "how_works_import"
+        )
         QMessageBox.information(
             self,
             self.tr_key("how_it_works_btn"),
-            "• Applies Xcursor themes natively via gsettings (org.gnome.desktop.interface) for GNOME Shell Wayland/X11, and synchronizes GTK 3/4, Xcursor defaults, and ~/.Xresources.\n\n"
-            "• Shuffle modes: Shuffle Bag (non-repeating), pure random, round-robin cycle, every-N-presses counter, per cursor-role mixing, least-used weighted random, and random avoiding recent repeats.\n\n"
-            "• Import accepts Xcursor ZIP/TAR/folders and Windows cursor packs (.cur/.ani folders or ZIPs, with install.inf when present) — Windows packs are converted in the background and installed to ~/.local/share/icons.\n\n"
-            "• CLI: --random / --shuffle-force, --set-mode <id>, --apply <id>, --size <px>, --status, --background (single-instance IPC).",
+            "\n\n".join(
+                [
+                    self.tr_key("how_works_apply_header", detail=apply_line),
+                    self.tr_key("how_works_modes"),
+                    self.tr_key("how_works_import_header", detail=import_line),
+                    self.tr_key("how_works_cli"),
+                ]
+            ),
         )
 
     def open_selected_folder(self) -> None:
@@ -3554,6 +3609,8 @@ class MainWindow(QMainWindow):
             pass
         self._update_status_indicator()
         self._tick_countdown()
+        set_default_language(new_lang)
+        self.i18n.set_preference(new_lang)
         msg = self.tr_key("msg_saved_body")
         if new_lang != old_lang:
             msg += "\n(Restart app to apply interface language change)"
@@ -3583,7 +3640,7 @@ class MainWindow(QMainWindow):
         total = max(1, len(candidates))
         for idx, src in enumerate(candidates):
             if progress is not None:
-                progress(20 + int(70 * idx / total), f"Đang cài theme {src.name}…")
+                progress(20 + int(70 * idx / total), self.tr_key("import_progress_installing_theme", name=src.name))
             validate_internal_symlinks(src)
             dest_name = src.name
             dest = USER_THEMES / dest_name
@@ -3647,7 +3704,7 @@ class MainWindow(QMainWindow):
         staging = CONFIG_DIR / "import-staging"
 
         def _work(progress):
-            progress(5, "Đang đọc gói theme…")
+            progress(5, self.tr_key("import_progress_reading"))
             try:
                 candidates = extract_themes_safely(archive_path, staging)
             except ValueError:
@@ -3658,7 +3715,7 @@ class MainWindow(QMainWindow):
                     )
                     return [result.theme_id]
                 raise
-            progress(15, "Đang giải nén…")
+            progress(15, self.tr_key("import_progress_extracting"))
             return self._install_theme_dirs(candidates, interactive=False, progress=progress)
 
         def _cleanup(_result=None) -> None:
@@ -3707,7 +3764,7 @@ class MainWindow(QMainWindow):
             return
 
         def _work(progress):
-            progress(15, "Đang cài theme…")
+            progress(15, self.tr_key("import_progress_installing"))
             return self._install_theme_dirs(candidates, interactive=False, progress=progress)
 
         def _done(installed: list[str]) -> None:
@@ -3721,7 +3778,8 @@ class MainWindow(QMainWindow):
 
     def import_windows_pack(self, kind: str = "zip") -> None:
         """Import a Windows cursor pack: ZIP archive or folder of .cur/.ani."""
-        if self.ensure_win2xcur() is None:
+        win2xcur_path = self.ensure_win2xcur()
+        if win2xcur_path is None:
             return  # setup guide shown; user can re-open Import after installing
         if kind == "folder":
             chosen = QFileDialog.getExistingDirectory(
@@ -3743,7 +3801,7 @@ class MainWindow(QMainWindow):
             if not chosen:
                 return
             source = Path(chosen)
-        self._import_windows_from_path(source)
+        self._import_windows_from_path(source, win2xcur_path=win2xcur_path)
 
     def show_blz_guide(self) -> None:
         """Show the BLZ download guide (non-modal); closing it marks it seen."""
@@ -3793,11 +3851,15 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.critical(self, APP_NAME, message)
 
-    def _import_windows_from_path(self, source: Path) -> None:
-        if self.ensure_win2xcur() is None:
+    def _import_windows_from_path(self, source: Path, win2xcur_path: Path | None = None) -> None:
+        win2xcur_exe = win2xcur_path or self.ensure_win2xcur()
+        if win2xcur_exe is None:
             return
+
         def _work(progress):
-            return build_windows_theme(source, USER_THEMES, progress=progress)
+            return build_windows_theme(
+                source, USER_THEMES, progress=progress, win2xcur_path=win2xcur_exe
+            )
 
         def _done(result) -> None:
             included = list(self.settings.get("random_included", []))
@@ -3888,3 +3950,212 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, f"Exported to:\n{dest}")
         except OSError as e:
             QMessageBox.critical(self, APP_NAME, str(e))
+
+    # --- Backup / Restore (portable across distros and machines) ---
+    def create_backup_archive(self) -> None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        default_path = str(Path.home() / f"cursor-shuffle-backup-{stamp}.zip")
+        dest, _ = QFileDialog.getSaveFileName(
+            self, self.tr_key("act_backup_create"), default_path, "ZIP (*.zip)"
+        )
+        if not dest:
+            return
+        dest_path = Path(dest)
+        settings_snapshot = dict(self.settings)
+        active_theme = self.current_id
+
+        def _work(progress):
+            progress(5, self.tr_key("import_progress_backup"))
+            return create_backup(
+                USER_THEMES,
+                settings_snapshot,
+                dest_path,
+                active_theme=active_theme,
+                app_version=APP_VERSION,
+                progress=progress,
+            )
+
+        def _done(manifest) -> None:
+            QMessageBox.information(
+                self,
+                self.tr_key("backup_done_title"),
+                self.tr_key(
+                    "backup_done_body",
+                    path=dest_path,
+                    themes=len(manifest.get("themes", [])),
+                ),
+            )
+
+        def _failed(message: str) -> None:
+            QMessageBox.critical(self, self.tr_key("backup_error_title"), message)
+
+        self._run_background_with_progress(
+            self.tr_key("act_backup_create"), _work, _done, on_failed=_failed
+        )
+
+    def _apply_restored_settings_to_ui(self) -> None:
+        """Push restored settings into widgets that were built once at startup."""
+        if hasattr(self, "size"):
+            self.size.setValue(max(16, min(64, int(self.settings.get("size", 24) or 24))))
+        if hasattr(self, "instant_size_chk"):
+            self.instant_size_chk.setChecked(bool(self.settings.get("instant_size_apply", True)))
+        if hasattr(self, "interval"):
+            self.interval.setValue(max(1, int(self.settings.get("interval_minutes", 30) or 30)))
+        if hasattr(self, "clicks_per_shuffle"):
+            self.clicks_per_shuffle.setValue(
+                max(1, int(self.settings.get("clicks_per_shuffle", 5) or 5))
+            )
+        if hasattr(self, "schedule_times_edit"):
+            self.schedule_times_edit.setText(
+                str(self.settings.get("schedule_times", "08:00,12:00,18:00"))
+            )
+        if hasattr(self, "idle_minutes_spin"):
+            self.idle_minutes_spin.setValue(max(1, int(self.settings.get("idle_minutes", 5) or 5)))
+        if hasattr(self, "startup_delay_spin"):
+            self.startup_delay_spin.setValue(
+                max(0, min(60, int(self.settings.get("startup_delay_seconds", 1) or 0)))
+            )
+        if hasattr(self, "per_role_percent_spin"):
+            self.per_role_percent_spin.setValue(
+                max(10, min(100, int(self.settings.get("per_role_random_percent", 100) or 100)))
+            )
+        if hasattr(self, "per_role_avoid_check"):
+            self.per_role_avoid_check.setChecked(bool(self.settings.get("per_role_avoid_last", True)))
+        if hasattr(self, "auto_cooldown_spin"):
+            self.auto_cooldown_spin.setValue(
+                max(0, min(600, int(self.settings.get("auto_cooldown_seconds", 20) or 0)))
+            )
+        if hasattr(self, "pool_mode_combo"):
+            idx = self.pool_mode_combo.findData(self.settings.get("random_pool_mode", "selected"))
+            if idx >= 0:
+                self.pool_mode_combo.setCurrentIndex(idx)
+        if hasattr(self, "reset_on_manual_check"):
+            self.reset_on_manual_check.setChecked(
+                bool(self.settings.get("reset_timer_on_manual", True))
+            )
+        if hasattr(self, "close_behavior_combo"):
+            idx = self.close_behavior_combo.findData(
+                self.settings.get("close_behavior", "auto")
+            )
+            if idx >= 0:
+                self.close_behavior_combo.setCurrentIndex(idx)
+        if hasattr(self, "hotkey"):
+            hotkey_val = self.settings.get("hotkey", "Ctrl+Alt+R")
+            self.hotkey.setText(hotkey_val)
+            try:
+                self.shortcut.setKey(QKeySequence(hotkey_val))
+            except Exception:
+                pass
+            if hasattr(self, "random_btn"):
+                self.random_btn.setText(f"{self.tr_key('btn_random_now')} ({hotkey_val})")
+        if hasattr(self, "gnome_accel"):
+            self.gnome_accel.setText(self.settings.get("gnome_shortcut", "<Primary><Alt>r"))
+        if hasattr(self, "lang_combo"):
+            idx = self.lang_combo.findData(self.settings.get("language", "auto"))
+            if idx >= 0:
+                self.lang_combo.setCurrentIndex(idx)
+                set_default_language(self.settings.get("language", "auto"))
+                self.i18n.set_preference(self.settings.get("language", "auto"))
+        if hasattr(self, "trigger_checks"):
+            active_triggers = set(sanitize_triggers(self.settings.get("shuffle_triggers")))
+            for tid, chk in self.trigger_checks.items():
+                chk.blockSignals(True)
+                chk.setChecked(tid in active_triggers)
+                chk.blockSignals(False)
+        if hasattr(self, "preview") and hasattr(self.preview, "inherit_toggle"):
+            self.preview.inherit_toggle.blockSignals(True)
+            self.preview.inherit_toggle.setChecked(
+                bool(self.settings.get("preview_inherit_parent", True))
+            )
+            self.preview.inherit_toggle.blockSignals(False)
+            self.preview._inherit_enabled = bool(
+                self.settings.get("preview_inherit_parent", True)
+            )
+
+    def restore_backup_archive(self) -> None:
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self,
+            self.tr_key("act_backup_restore"),
+            str(Path.home()),
+            "Cursor Shuffle backup (*.zip);;All files (*)",
+        )
+        if not chosen:
+            return
+        archive_path = Path(chosen)
+        try:
+            manifest = inspect_backup(archive_path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, self.tr_key("backup_error_title"), str(exc))
+            return
+        theme_count = len(manifest.get("themes") or [])
+        answer = QMessageBox.question(
+            self,
+            self.tr_key("backup_restore_confirm_title"),
+            self.tr_key(
+                "backup_restore_confirm_body",
+                themes=theme_count,
+                size=self.size.value(),
+            ),
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        settings_snapshot = dict(self.settings)
+        active_theme = self.current_id
+
+        def _work(progress):
+            # Safety copy of the current setup, taken off the GUI thread.
+            try:
+                safety_zip = (
+                    CONFIG_DIR
+                    / "backups"
+                    / f"pre-restore-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+                )
+                create_backup(
+                    USER_THEMES,
+                    settings_snapshot,
+                    safety_zip,
+                    active_theme=active_theme,
+                    app_version=APP_VERSION,
+                )
+            except (OSError, ValueError):
+                pass
+            progress(5, self.tr_key("import_progress_restoring"))
+            return restore_backup(archive_path, USER_THEMES, progress=progress)
+
+        def _done(result) -> None:
+            restored = result.get("restored_themes") or []
+            restored_settings = result.get("settings") or {}
+            for key, value in restored_settings.items():
+                if key in (
+                    "active_theme",
+                    "shuffle_bag",
+                    "role_bags",
+                    "shuffle_click_counter",
+                    "last_random_at",
+                    "per_role_last_assignments",
+                ):
+                    continue
+                self.settings[key] = value
+            pool = list(self.settings.get("random_included") or [])
+            for tid in restored:
+                if tid not in pool:
+                    pool.append(tid)
+            self.settings["random_included"] = pool
+            self.save_settings()
+            if restored:
+                body = self.tr_key("backup_restored", themes=len(restored))
+            else:
+                body = self.tr_key("backup_restore_no_themes")
+            QMessageBox.information(self, self.tr_key("act_backup_restore"), body)
+            self._apply_restored_settings_to_ui()
+            self._on_triggers_changed()
+            self._sync_system_toggles()
+            self.restore_schedule()
+            self.refresh(blocking=True)
+
+        def _failed(message: str) -> None:
+            QMessageBox.critical(self, self.tr_key("backup_error_title"), message)
+
+        self._run_background_with_progress(
+            self.tr_key("act_backup_restore"), _work, _done, on_failed=_failed
+        )

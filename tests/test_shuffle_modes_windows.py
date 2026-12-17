@@ -626,15 +626,26 @@ class TestWin2xcurDetection(unittest.TestCase):
             self.assertIn("ImageMagick", message)
 
     def test_setup_commands_per_distro(self):
-        expectations = {"debian": "apt", "fedora": "dnf", "arch": "pacman"}
+        expectations = {
+            "debian": "apt",
+            "fedora": "dnf",
+            "arch": "pacman",
+            "opensuse": "zypper",
+            "alpine": "apk",
+        }
         for distro_id, tool in expectations.items():
             step1, step2 = WIN2XCUR_SETUP_COMMANDS[distro_id]
             self.assertIn(tool, step1, distro_id)
             self.assertIn("magick", step1.lower(), distro_id)
             self.assertEqual(step2, "pipx install win2xcur")
+        generic_step1, generic_step2 = WIN2XCUR_SETUP_COMMANDS["other"]
+        self.assertIn("pipx", generic_step1)
+        self.assertIn("ImageMagick", generic_step1)
+        self.assertEqual(generic_step2, "pipx install win2xcur")
 
     def test_setup_dialog_commands_copy_and_recheck(self):
         dialog = Win2xcurSetupDialog(None, Translator("en"))
+        dialog.distro_combo.setCurrentIndex(dialog.distro_combo.findData("debian"))
         self.assertIn("apt", dialog.step1_edit.toPlainText())
         self.assertEqual(dialog.step2_edit.toPlainText(), "pipx install win2xcur")
         # Switch distro -> commands update.
@@ -656,6 +667,205 @@ class TestWin2xcurDetection(unittest.TestCase):
             self.assertTrue(dialog.continue_btn.isEnabled())
             self.assertEqual(dialog.win2xcur_path, Path("/home/u/.local/bin/win2xcur"))
         dialog.close()
+
+    def test_setup_dialog_preselects_detected_distro_and_browse(self):
+        with patch.object(ui_module, "distro_setup_key", return_value="arch"):
+            dialog = Win2xcurSetupDialog(None, Translator("en"))
+        self.assertEqual(dialog.distro_combo.currentData(), "arch")
+        self.assertIn("pacman", dialog.step1_edit.toPlainText())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "win2xcur"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exe.chmod(0o755)
+            with patch.object(
+                ui_module.QFileDialog, "getOpenFileName", return_value=(str(exe), "All files (*)")
+            ):
+                dialog._browse()
+            self.assertEqual(dialog.win2xcur_path, exe)
+            self.assertTrue(dialog.continue_btn.isEnabled())
+            self.assertFalse(dialog._error_lbl is not None)
+        dialog.close()
+
+    def test_build_windows_theme_accepts_explicit_win2xcur_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "pack"
+            src.mkdir()
+            make_dib_cur(src / "Arrow.cur")
+            fake = make_fake_win2xcur(root / "bin")
+            dest = root / "icons"
+            with patch.object(wc_module, "find_win2xcur", return_value=None):
+                result = build_windows_theme(src, dest, win2xcur_path=fake)
+            self.assertTrue((result.theme_path / "cursors" / "default").is_file())
+            # The validation error is friendly and localized, never a raw repr.
+            with patch.object(wc_module, "find_win2xcur", return_value=None):
+                with self.assertRaises(Win2xcurNotFoundError):
+                    build_windows_theme(src, dest)
+
+    def test_flatpak_guards_use_localized_messages(self):
+        from cursor_shuffle import platform_backend as pb
+
+        with patch.object(pb, "IS_FLATPAK", True):
+            ok, msg = pb.set_desktop_launcher_installed(True)
+            self.assertTrue(ok)
+            self.assertEqual(Translator("en").tr("launcher_flatpak_managed"), msg)
+
+        with (
+            patch.object(pb, "IS_FLATPAK", False),
+            patch("cursor_shuffle.platform_backend.shutil.which", return_value=None),
+        ):
+            ok, msg = pb.set_flatpak_cursor_override(True)
+            self.assertFalse(ok)
+            self.assertEqual(Translator("en").tr("flatpak_cli_missing"), msg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config"
+            data = root / "data"
+            with (
+                patch.object(pb, "IS_FLATPAK", True),
+                patch.object(pb, "HOME", root),
+                patch.object(pb, "XDG_CONFIG_HOME", cfg),
+                patch.object(pb, "XDG_DATA_HOME", data),
+                patch.object(pb, "LOCAL_SHARE_THEMES", data / "icons"),
+                patch.object(pb, "get_user_theme_dirs", return_value=(data / "icons",)),
+                patch.object(pb, "desktop_environment", return_value="xfce"),
+                patch("cursor_shuffle.platform_backend.shutil.which", return_value=None),
+                patch.object(pb, "run", return_value=(True, "")),
+            ):
+                ok, errors = pb.apply_theme("Demo", 24)
+            self.assertTrue(ok)
+            self.assertTrue(any("XFCE" in e and "Flatpak" in e for e in errors), errors)
+            self.assertIn("Demo", (cfg / "gtk-3.0" / "settings.ini").read_text())
+            self.assertTrue((data / "icons" / "default" / "index.theme").is_file())
+
+        with (
+            patch.object(pb, "IS_FLATPAK", False),
+            patch("cursor_shuffle.platform_backend.shutil.which", return_value="/usr/bin/flatpak"),
+            patch.object(pb, "run", return_value=(True, "+ xdg-data/icons:ro\n+ xdg-config/gtk-3.0:ro")) as run_mock,
+        ):
+            self.assertTrue(pb.is_flatpak_cursor_override_enabled())
+            ok, _msg = pb.set_flatpak_cursor_override(True)
+            self.assertTrue(ok)
+            args = run_mock.call_args.args[0]
+            self.assertIn("--filesystem=xdg-data/icons:ro", args)
+            self.assertIn("--filesystem=~/.icons:ro", args)
+            ok, _msg = pb.set_flatpak_cursor_override(False)
+            self.assertTrue(ok)
+            args = run_mock.call_args.args[0]
+            self.assertIn("--nofilesystem=xdg-data/icons", args)
+
+        # Flatpak gsettings is refused with a clear message when the dconf GIO module is absent.
+        with (
+            patch.object(pb, "IS_FLATPAK", True),
+            patch.object(pb, "_flatpak_dconf_module_available", return_value=False),
+        ):
+            ok, msg = pb.run(["gsettings", "get", "x", "y"])
+            self.assertFalse(ok)
+            self.assertEqual(Translator("en").tr("msg_flatpak_dconf_missing"), msg)
+
+    def test_distro_detection_maps_os_release_family(self):
+        from cursor_shuffle import distro_info
+
+        with tempfile.TemporaryDirectory() as tmp:
+            osrel = Path(tmp) / "os-release"
+            osrel.write_text('ID=opensuse-tumbleweed\nID_LIKE="suse"\nPRETTY_NAME="openSUSE Tumbleweed"\n')
+            with patch.object(distro_info, "_OS_RELEASE_PATHS", (osrel,)):
+                self.assertEqual(distro_info.distro_setup_key(), "opensuse")
+                self.assertEqual(distro_info.distro_label(), "openSUSE Tumbleweed")
+
+            osrel.write_text('ID=linuxmint\nID_LIKE="ubuntu debian"\nNAME="Linux Mint"\n')
+            with patch.object(distro_info, "_OS_RELEASE_PATHS", (osrel,)):
+                self.assertEqual(distro_info.distro_setup_key(), "debian")
+
+            osrel.write_text('ID=void\nNAME="Void"\n')
+            with patch.object(distro_info, "_OS_RELEASE_PATHS", (osrel,)):
+                self.assertEqual(distro_info.distro_setup_key(), "other")
+
+
+class TestBackupRestore(unittest.TestCase):
+    def _make_theme(self, root: Path, name: str, color: bytes = b"\x00\x80\xff\xff") -> Path:
+        theme = root / name
+        (theme / "cursors").mkdir(parents=True)
+        (theme / "index.theme").write_text(f"[Icon Theme]\nName={name}\nInherits=Adwaita\n")
+        make_xcursor(theme / "cursors" / "default", size=16)
+        os.symlink("default", theme / "cursors" / "left_ptr")
+        return theme
+
+    def test_create_and_restore_backup_roundtrip(self):
+        from cursor_shuffle.backup import create_backup, inspect_backup, restore_backup
+        from cursor_shuffle.randomizer import default_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icons = root / "icons"
+            self._make_theme(icons, "PackA")
+            self._make_theme(icons, "PackB")
+            settings = default_settings()
+            settings["size"] = 48
+            settings["interval_minutes"] = 15
+            settings["shuffle_triggers"] = ["timer", "clicks"]
+            settings["shuffle_bag"] = ["PackA"]
+            settings["active_theme"] = "PackA"
+            settings["random_included"] = ["PackA", "PackB"]
+            settings["last_random_at"] = 1234.5
+            settings["custom_cursor_base_id"] = "PackA"
+
+            archive = root / "backup.zip"
+            manifest = create_backup(icons, settings, archive, active_theme="PackA", app_version="1.0.0")
+            self.assertEqual(manifest["themes"], ["PackA", "PackB"])
+            self.assertNotIn("shuffle_bag", manifest["settings"])
+            self.assertNotIn("active_theme", manifest["settings"])
+            self.assertEqual(manifest["settings"]["size"], 48)
+            self.assertEqual(manifest["settings"]["shuffle_triggers"], ["timer", "clicks"])
+            self.assertEqual(inspect_backup(archive)["themes"], ["PackA", "PackB"])
+
+            target_icons = root / "other" / "icons"
+            target_settings = default_settings()
+            result = restore_backup(archive, target_icons, settings=target_settings)
+            self.assertEqual(sorted(result["restored_themes"]), ["PackA", "PackB"])
+            self.assertEqual(target_settings["size"], 48)
+            self.assertEqual(target_settings["interval_minutes"], 15)
+            self.assertEqual(target_settings["shuffle_triggers"], ["timer", "clicks"])
+            restored = target_icons / "PackA"
+            self.assertTrue((restored / "index.theme").is_file())
+            self.assertTrue((restored / "cursors" / "left_ptr").is_symlink())
+            self.assertEqual(os.readlink(restored / "cursors" / "left_ptr"), "default")
+            self.assertTrue((restored / "cursors" / "default").read_bytes().startswith(b"Xcur"))
+
+    def test_restore_rejects_traversal_and_invalid_archives(self):
+        from cursor_shuffle.backup import create_backup, inspect_backup, restore_backup
+        from cursor_shuffle.randomizer import default_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icons = root / "icons"
+            self._make_theme(icons, "PackA")
+            archive = root / "backup.zip"
+            create_backup(icons, default_settings(), archive)
+
+            evil = root / "evil.zip"
+            with zipfile.ZipFile(evil, "w") as zf:
+                zf.writestr("cursor-shuffle-backup/../../escape.txt", b"x")
+            with self.assertRaises(ValueError):
+                restore_backup(evil, root / "target")
+
+            not_backup = root / "random.zip"
+            with zipfile.ZipFile(not_backup, "w") as zf:
+                zf.writestr("hello.txt", b"world")
+            with self.assertRaises(ValueError):
+                inspect_backup(not_backup)
+
+            unsafe_symlink = root / "link.zip"
+            with zipfile.ZipFile(unsafe_symlink, "w") as zf:
+                zf.writestr("cursor-shuffle-backup/manifest.json", '{"format": "cursor-shuffle-backup", "version": 1, "themes": []}')
+                zi = zipfile.ZipInfo("cursor-shuffle-backup/themes/PackA/cursors/left_ptr")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, b"/etc/passwd")
+            with self.assertRaises(ValueError):
+                restore_backup(unsafe_symlink, root / "target2")
+            self.assertFalse((root / "target2").exists() and any((root / "target2").rglob("*")))
 
 
 class TestMixedThemeAndCursorFix(unittest.TestCase):
