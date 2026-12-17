@@ -42,17 +42,24 @@ jobs:
         run: appstreamcli validate --no-net data/io.github.tx207.cursor-shuffle.metainfo.xml
       - name: Validate desktop entry
         run: desktop-file-validate data/io.github.tx207.cursor-shuffle.desktop
-      - name: Check XML well-formedness and trailing newlines
+      - name: Check XML well-formedness
+        run: xmllint --noout data/io.github.tx207.cursor-shuffle.metainfo.xml
+      - name: Check trailing newlines
         run: |
-          xmllint --noout data/io.github.tx207.cursor-shuffle.metainfo.xml
-          python3 -c "
+          python3 - <<'PY'
           from pathlib import Path
-          bad = [str(p) for p in Path('data').rglob('*')
-                 if p.is_file() and p.suffix in {'.xml', '.desktop', '.svg'}
-                 and not p.read_bytes().endswith(b'\n')]
-          raise SystemExit('Missing trailing newline: ' + ', '.join(bad) if bad else '')
-          "
+
+          bad = [
+              str(p)
+              for p in Path("data").rglob("*")
+              if p.is_file()
+              and p.suffix in {".xml", ".desktop", ".svg"}
+              and not p.read_bytes().endswith(b"\n")
+          ]
+          if bad:
+              raise SystemExit("Missing trailing newline: " + ", ".join(bad))
+          PY
       - name: Lint Flatpak manifest
         run: |
-          python3 -m pip install flatpak-builder-lint
-          flatpak-builder-lint manifest flatpak/io.github.tx207.cursor-shuffle.yml
+          docker run --rm -v "$PWD:/mnt" ghcr.io/flathub/flatpak-builder-lint:latest \
+            manifest /mnt/flatpak/io.github.tx207.cursor-shuffle.yml
