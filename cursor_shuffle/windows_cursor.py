@@ -28,6 +28,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .i18n import tr
 from .randomizer import CANONICAL_ROLES
 
 __all__ = [
@@ -302,8 +303,20 @@ WIN2XCUR_SETUP_COMMANDS: dict[str, tuple[str, str]] = {
         "sudo pacman -S --needed pipx imagemagick",
         "pipx install win2xcur",
     ),
+    "opensuse": (
+        "sudo zypper install -y pipx ImageMagick",
+        "pipx install win2xcur",
+    ),
+    "alpine": (
+        "sudo apk add pipx imagemagick imagemagick-jpeg",
+        "pipx install win2xcur",
+    ),
+    "other": (
+        "python3 -m pip install --user pipx && python3 -m pipx ensurepath  # then install ImageMagick (libMagickWand) with your package manager",
+        "pipx install win2xcur",
+    ),
 }
-WIN2XCUR_DISTRO_IDS: tuple[str, ...] = ("debian", "fedora", "arch")
+WIN2XCUR_DISTRO_IDS: tuple[str, ...] = ("debian", "fedora", "arch", "opensuse", "alpine", "other")
 
 
 class Win2xcurNotFoundError(RuntimeError):
@@ -312,13 +325,7 @@ class Win2xcurNotFoundError(RuntimeError):
     def __init__(self, searched: list[str] | None = None):
         self.searched = list(searched or [])
         searched_text = "\n".join(f"  - {p}" for p in self.searched) or "  - (no paths)"
-        super().__init__(
-            "Không tìm thấy công cụ win2xcur trên máy này.\n"
-            "win2xcur là bắt buộc để chuyển đổi .cur/.ani của Windows sang Xcursor (cài một lần duy nhất).\n"
-            f"Đã tìm tại:\n{searched_text}\n"
-            "Hãy mở mục hướng dẫn cài đặt trong app (Import ▸ Cursor Windows khi chưa có win2xcur) "
-            "hoặc mục 'Cài đặt win2xcur' trong README."
-        )
+        super().__init__(tr("win2xcur_not_found", paths=searched_text))
 
 
 class Win2xcurConversionError(RuntimeError):
@@ -384,20 +391,16 @@ def _validate_xcursor_file(path: Path) -> bool:
 
 def _friendly_conversion_error(source_name: str, output_text: str, returncode: int | None) -> str:
     text = (output_text or "").strip()
-    tail = "\n".join(text.splitlines()[-8:]) if text else "(win2xcur không in thêm thông tin nào)"
-    lines = [f"win2xcur không chuyển đổi được file “{source_name}”."]
+    tail = "\n".join(text.splitlines()[-8:]) if text else tr("win2xcur_no_output")
+    lines = [tr("win2xcur_convert_failed", name=source_name)]
     lowered = text.lower()
     if "magickwand" in lowered or "libmagick" in lowered or "shared library" in lowered \
             or "cannot open shared object" in lowered or "no module named" in lowered:
-        lines.append(
-            "Có vẻ đang thiếu thư viện ảnh ImageMagick (libMagickWand) mà win2xcur cần lúc chạy. "
-            "Hãy cài lại bước 1 trong hướng dẫn cài đặt win2xcur (Ubuntu/Debian: imagemagick; "
-            "Fedora: ImageMagick-libs; Arch: imagemagick), rồi bấm Kiểm tra lại."
-        )
+        lines.append(tr("win2xcur_magick_missing"))
     elif "permission denied" in lowered:
-        lines.append("File không có quyền thực thi/đọc. Kiểm tra quyền của win2xcur và thư mục chứa cursor.")
+        lines.append(tr("win2xcur_permission_denied"))
     if returncode not in (None, 0):
-        lines.append(f"Mã thoát: {returncode}.")
+        lines.append(tr("win2xcur_exit_code", code=returncode))
     lines.append(f"---\n{tail}")
     return "\n".join(lines)
 
@@ -433,12 +436,12 @@ def convert_with_win2xcur(
             )
         except subprocess.TimeoutExpired as exc:
             raise Win2xcurConversionError(
-                f"win2xcur quá thời gian ({timeout:.0f}s) khi chuyển “{src.name}”."
+                tr("win2xcur_timeout", seconds=timeout, name=src.name)
             ) from exc
         except OSError as exc:
             raise Win2xcurConversionError(
                 _friendly_conversion_error(
-                    src.name, f"Không chạy được {exe}: {exc}", None
+                    src.name, tr("win2xcur_launch_failed", exe=exe, error=exc), None
                 )
             ) from exc
 
@@ -473,7 +476,7 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
         for member in archive.infolist():
             target = (dest / member.filename).resolve()
             if not target.is_relative_to(dest_resolved):
-                raise ValueError("File ZIP chứa đường dẫn không an toàn (Path Traversal).")
+                raise ValueError(tr("zip_unsafe_path"))
         archive.extractall(dest)
 
 
@@ -492,7 +495,7 @@ def _find_pack_group(root: Path) -> tuple[Path, list[Path], Path | None]:
                 inf_candidates.append(current / f)
 
     if not groups:
-        raise ValueError("Không tìm thấy file .cur/.ani nào trong nguồn đã chọn.")
+        raise ValueError(tr("win_pack_no_cursors"))
 
     def score(item: tuple[Path, list[Path]]) -> tuple:
         folder, files = item
@@ -520,7 +523,7 @@ def _unique_theme_dirname(install_root: Path, base: str) -> str:
         candidate = f"{base}-{i}"
         if not (install_root / candidate).exists():
             return candidate
-    raise ValueError(f"Không tìm được tên thư mục trống cho theme {base!r}")
+    raise ValueError(tr("win_pack_no_dirname", base=repr(base)))
 
 
 def build_windows_theme(
@@ -529,6 +532,7 @@ def build_windows_theme(
     *,
     progress=None,
     theme_name: str | None = None,
+    win2xcur_path: Path | None = None,
 ) -> WindowsImportResult:
     """Convert a Windows cursor pack (zip / folder / single file) into an
     Xcursor theme installed under ``install_root``.
@@ -548,16 +552,16 @@ def build_windows_theme(
         staging: Path | None = None
         source = Path(source).expanduser().resolve()
         if not source.exists():
-            raise ValueError(f"Nguồn không tồn tại: {source}")
+            raise ValueError(tr("import_source_missing", path=source))
 
-        win2xcur_exe = find_win2xcur()
+        win2xcur_exe = Path(win2xcur_path).expanduser() if win2xcur_path else find_win2xcur()
         if win2xcur_exe is None:
             raise Win2xcurNotFoundError(
                 ["$PATH (shutil.which)", *[str(p) for p in win2xcur_search_paths()]]
             )
-        report(2, f"Đang dùng win2xcur: {win2xcur_exe}")
+        report(2, tr("win_import_using", path=win2xcur_exe))
 
-        report(3, "Đang đọc gói con trỏ Windows…")
+        report(3, tr("win_import_reading"))
         if source.is_file() and source.suffix.lower() == ".zip":
             staging = tmp_path / "src"
             _safe_extract_zip(source, staging)
@@ -570,7 +574,7 @@ def build_windows_theme(
             search_root = source.parent
             default_base = source.stem
         else:
-            raise ValueError("Nguồn phải là file .zip, thư mục, hoặc file .cur/.ani")
+            raise ValueError(tr("win_import_bad_source"))
 
         if source.is_file() and source.suffix.lower() in (".cur", ".ani"):
             group_files = [source]
@@ -621,10 +625,7 @@ def build_windows_theme(
             _ = stem_num
 
         if not role_to_file:
-            raise ValueError(
-                "Không ánh xạ được file .cur/.ani nào sang vai trò Xcursor. "
-                "Hãy kiểm tra install.inf hoặc tên file trong gói Windows."
-            )
+            raise ValueError(tr("win_import_unmapped"))
 
         display_name = (theme_name or inf_display or default_base.replace("-", " ").strip()
                         or "Windows Cursor Theme")
@@ -644,7 +645,7 @@ def build_windows_theme(
                 src_file = role_to_file[role]
                 report(
                     5 + int(80 * index / max(1, total)),
-                    f"Đang chuyển {src_file.name} → {role}…",
+                    tr("win_import_converting", name=src_file.name, role=role),
                 )
                 dest_file = cursors_dir / role
                 # Conversion is delegated entirely to win2xcur (hotspot and
@@ -655,14 +656,14 @@ def build_windows_theme(
             # Guarantee the full 15-role set: missing anchors fall back to default.
             anchored = [r for r in CANONICAL_ROLES if (cursors_dir / r).exists()]
             if not anchored:
-                raise ValueError("Chuyển đổi thất bại: không tạo được cursor nào.")
+                raise ValueError(tr("win_import_no_cursor_created"))
             fallback = "default" if "default" in anchored else anchored[0]
             if fallback != "default":
-                warnings.append(f"Thiếu role default; dùng {fallback} làm mặc định dự phòng.")
+                warnings.append(tr("win_import_missing_default", fallback=fallback))
             for role in CANONICAL_ROLES:
                 if not (cursors_dir / role).exists():
                     os.symlink(fallback, cursors_dir / role)
-                    warnings.append(f"Thiếu {role}: dùng tạm {fallback}.")
+                    warnings.append(tr("win_import_missing_role", role=role, fallback=fallback))
 
             for anchor, aliases in SYMLINK_ALIASES.items():
                 if not (cursors_dir / anchor).exists():
@@ -673,21 +674,21 @@ def build_windows_theme(
                         continue
                     os.symlink(anchor, link)
 
-            report(90, "Đang tạo index.theme…")
+            report(90, tr("win_import_making_index"))
             (staging_theme / "index.theme").write_text(
                 "[Icon Theme]\n"
                 f"Name={display_name}\n"
-                "Comment=Được chuyển từ Windows cursor (.cur/.ani) bởi Cursor Shuffle\n",
+                f"Comment={tr('win_import_comment')}\n",
                 encoding="utf-8",
             )
-            report(95, "Đang cài đặt theme…")
+            report(95, tr("win_import_installing"))
             os.replace(staging_theme, dest_theme)
         except BaseException:
             if staging_theme.exists():
                 shutil.rmtree(staging_theme, ignore_errors=True)
             raise
 
-        report(100, f"Đã nhập theme {display_name}.")
+        report(100, tr("win_import_done", name=display_name))
         return WindowsImportResult(
             theme_id=theme_id,
             theme_path=dest_theme,

@@ -1,0 +1,58 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libxkbcommon-x11-0 libxcb-cursor0 libglib2.0-0t64 \
+            libsm6 libxext6 libxrender1 libfontconfig1
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Run headless test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/ -q
+
+  metadata:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            appstream desktop-file-utils libxml2-utils
+      - name: Validate AppStream metainfo
+        run: appstreamcli validate --no-net data/io.github.tx207.cursor-shuffle.metainfo.xml
+      - name: Validate desktop entry
+        run: desktop-file-validate data/io.github.tx207.cursor-shuffle.desktop
+      - name: Check XML well-formedness and trailing newlines
+        run: |
+          xmllint --noout data/io.github.tx207.cursor-shuffle.metainfo.xml
+          python3 -c "
+          from pathlib import Path
+          bad = [str(p) for p in Path('data').rglob('*')
+                 if p.is_file() and p.suffix in {'.xml', '.desktop', '.svg'}
+                 and not p.read_bytes().endswith(b'\n')]
+          raise SystemExit('Missing trailing newline: ' + ', '.join(bad) if bad else '')
+          "
+      - name: Lint Flatpak manifest
+        run: |
+          python3 -m pip install flatpak-builder-lint
+          flatpak-builder-lint manifest flatpak/io.github.tx207.cursor-shuffle.yml

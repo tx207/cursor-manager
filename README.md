@@ -43,6 +43,7 @@ Cursor Shuffle ships without bundled themes. The packs used most with this app a
 - **Previews that look like the real desktop** — cursor images render at the true scaled size in their tile, hovering a preview tile uses that very cursor (hotspot and animation included), with light/dark background toggle and parent-theme inheritance.
 - **Smooth even with huge libraries** — theme scanning, preview frame decoding and Windows conversion all run on background threads with a progress bar; thumbnails/frames are LRU-cached so the UI never freezes.
 - **Deep GNOME & Flatpak integration** — applies via `gsettings` for GNOME Shell (Wayland/X11), syncs GTK 3/4, KDE, XFCE, Hyprland and `~/.Xresources`; background autostart, system-wide GNOME shortcut, autostart entry, system tray.
+- **Backup & restore across distros** — **Import ▸ Create backup (ZIP)** packs every user theme plus your settings into one portable archive; **Import ▸ Restore from backup…** brings it back on any other distribution or machine (settings are sanitized so only portable values travel).
 - **Instant feedback** — toasts/banners on apply and import success, countdown to the next rotation, clear import/convert status with a Cancel button.
 
 ## One random mechanism — six trigger situations
@@ -80,28 +81,46 @@ In the **Automation** tab, under *Pin a fixed cursor per role*: choose one pack 
 
 ### Installing `win2xcur` (Required for Windows Cursor Import)
 
-Cursor Shuffle converts `.cur`/`.ani` with the [`win2xcur`](https://pypi.org/project/win2xcur/) tool installed on your machine (a **one-time** install). If it is missing, the app shows a setup guide as soon as you click Import — pick your distro, copy each command, then press **Re-check** to unlock Import without restarting the app.
+Cursor Shuffle converts `.cur`/`.ani` with the [`win2xcur`](https://pypi.org/project/win2xcur/) tool installed on your machine (a **one-time** install). If it is missing, the app shows a setup guide as soon as you click Import — the dialog pre-selects the distribution it detects from `os-release`, lets you copy each command or browse straight to an already-installed `win2xcur` binary, and its **Re-check** button unlocks Import without restarting the app.
+
+> **Flatpak note:** the Flatpak sandbox cannot run the host's `win2xcur`, so Windows `.cur`/`.ani` import is only available in native installs (AppImage, source, distro package). The Flatpak build still imports Xcursor themes (ZIP/TAR/folder) and can create/restore backups.
 
 ```bash
-# Ubuntu / Debian / Kali — Step 1: image libraries + pipx
+# Ubuntu / Debian / Kali / Mint / Pop!_OS — Step 1: image libraries + pipx
 sudo apt update && sudo apt install -y pipx imagemagick
 # Step 2: install win2xcur
 pipx install win2xcur
 ```
 
 ```bash
-# Fedora — Step 1
+# Fedora / RHEL / Rocky / Alma — Step 1
 sudo dnf install -y pipx ImageMagick ImageMagick-libs
 # Step 2
 pipx install win2xcur
 ```
 
 ```bash
-# Arch / Manjaro — Step 1
+# Arch / Manjaro / EndeavourOS — Step 1
 sudo pacman -S --needed pipx imagemagick
 # Step 2
 pipx install win2xcur
 ```
+
+```bash
+# openSUSE Tumbleweed / Leap — Step 1
+sudo zypper install -y pipx ImageMagick
+# Step 2
+pipx install win2xcur
+```
+
+```bash
+# Alpine Linux — Step 1
+sudo apk add pipx imagemagick imagemagick-jpeg
+# Step 2
+pipx install win2xcur
+```
+
+On any other distribution (Void, NixOS, Gentoo, …) install ImageMagick (`libMagickWand`) and `pipx` with your package manager, then run `pipx install win2xcur` — the guide dialog's *Other / unknown distribution* entry shows the generic fallback commands, and the **Select win2xcur binary…** button accepts any executable path.
 
 **Quick fixes:**
 
@@ -196,6 +215,10 @@ The app is **single-instance**: invoking `cursor-shuffle` again brings the runni
 
 On Flatpak these paths live inside the sandbox data dir; the app uses `--filesystem=xdg-data/icons:create` and `~/.icons` (optional override) so themes show up correctly on the host.
 
+### Backup, restore & moving between distros
+
+**Import ▸ Create backup (ZIP)…** writes a self-describing archive (`cursor-shuffle-backup/manifest.json`, `settings.json`, `themes/<id>/…`) containing every valid user theme in `~/.local/share/icons` plus all portable settings. Keep it next to your dotfiles or transfer it to another laptop: on the target machine, install Cursor Shuffle and use **Import ▸ Restore from backup…** — theme folders are replaced or added, settings are applied (session-bound keys such as the active theme and shuffle bag are intentionally left out), and a safety backup of the current setup is created under `~/.config/cursor-shuffle/backups/` first. Relative symlinks inside a theme are preserved; absolute links or paths escaping a theme are rejected while creating and restoring the archive.
+
 ## Development & packaging
 
 ```bash
@@ -222,7 +245,9 @@ cursor_shuffle/
 ├── windows_cursor.py       .cur/.ani conversion + install.inf -> Xcursor
 ├── xcursor.py              Xcursor parser (QImage for threads), LRU cache, scanner
 ├── cursor_customization.py theme remapping + per-role mixed themes
-├── platform_backend.py     gsettings/GTK/KDE/Hyprland, autostart, IPC
+├── backup.py               portable backup/restore (manifest + themes + settings)
+├── distro_info.py          os-release based distribution detection
+├── platform_backend.py     gsettings/dconf/GTK/KDE/Hyprland, autostart, IPC
 └── gnome_cursor_theme.py   generates cursors_scalable for GNOME Shell
 ```
 

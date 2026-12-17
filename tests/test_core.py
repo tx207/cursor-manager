@@ -523,7 +523,7 @@ class TestCursorShuffle(unittest.TestCase):
         with patch("cursor_shuffle.xcursor.IS_FLATPAK", True):
             self.assertEqual(
                 get_system_theme_dirs(),
-                (Path("/run/host/usr/share/icons"), Path("/run/host/usr/local/share/icons")),
+                (Path("/run/host/share/icons"), Path("/run/host/user-share/icons")),
             )
 
     def test_flatpak_user_themes_use_shared_xdg_icons_directory(self) -> None:

@@ -4,35 +4,36 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>Cursor Shuffle</name>
-  <summary>Shuffle Xcursor themes on GNOME — with built-in Windows cursor import</summary>
+  <summary>Shuffle Xcursor themes on GNOME, with Windows cursor import</summary>
   <developer id="io.github.tx207">
     <name>tx207</name>
   </developer>
   <description>
-    <p>Cursor Shuffle manages, previews, and rotates Xcursor themes on Linux desktops with first-class GNOME (Wayland/X11) and Flatpak integration. Windows cursor packs (.cur/.ani, with install.inf) can be imported directly from the app — no manual conversion step.</p>
+    <p>Cursor Shuffle manages, previews, and rotates Xcursor themes on Linux desktops with first-class GNOME (Wayland/X11) and Flatpak integration. Windows cursor packs (.cur/.ani, with install.inf) can be imported directly from the app on native installs — no manual conversion step.</p>
     <ul>
       <li>One non-repeating Shuffle Bag mechanism, fired by six selectable trigger situations: time interval, after N Shuffle presses, on startup, at fixed times of day, per cursor-function randomisation, and when the machine is idle — each with its own tunable, safely clamped parameters and conflict warnings</li>
       <li>Pin a fixed pack per cursor role: that role always uses the chosen pack's cursor, whatever the current draw picks</li>
-      <li>Built-in Windows cursor import via win2xcur: converts .cur/.ani packs to Xcursor, generates the 15 canonical roles, alias symlinks, and index.theme</li>
+      <li>Windows cursor import via win2xcur (native installs): converts .cur/.ani packs to Xcursor, generates the 15 canonical roles, alias symlinks, and index.theme</li>
+      <li>Portable backup and restore: export every user theme plus your settings to one ZIP and restore it on another machine or distribution</li>
       <li>Live animated Xcursor preview with parent-theme inheritance and dark/light backdrop; the hover cursor is the exact preview image at its displayed size</li>
       <li>Background theme scanning, preview decoding, and conversion with progress dialogs and an LRU thumbnail/frame cache — the UI never freezes</li>
       <li>Safe archive extraction with path-traversal and symlink validation</li>
-      <li>A first-run guide points you to BLZ's official cursor-pack channels (X: x.com/BLZ_pixel, Pixiv: pixiv.net/users/5180178) with one-click import afterwards</li>
+      <li>A first-run guide points you to BLZ's official cursor-pack channels with one-click import afterwards</li>
     </ul>
   </description>
   <screenshots>
     <screenshot type="default">
       <caption>Browse, preview, and apply Xcursor themes</caption>
-      <image>https://raw.githubusercontent.com/tx207/cursor-shuffle/main/assets/screenshot-main.png</image>
+      <image>https://raw.githubusercontent.com/tx207/cursor-shuffle/v1.0.0/assets/screenshot-main.png</image>
     </screenshot>
     <screenshot>
       <caption>Configure shuffle trigger situations, per-role pins, and GNOME integration</caption>
-      <image>https://raw.githubusercontent.com/tx207/cursor-shuffle/main/assets/screenshot-automation.png</image>
+      <image>https://raw.githubusercontent.com/tx207/cursor-shuffle/v1.0.0/assets/screenshot-automation.png</image>
     </screenshot>
   </screenshots>
   <categories>
     <category>Settings</category>
-    <category>Utility</category>
+    <category>DesktopSettings</category>
   </categories>
   <keywords>
     <keyword>cursor</keyword>
