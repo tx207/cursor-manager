@@ -36,6 +36,14 @@ from cursor_shuffle.windows_cursor import parse_install_inf
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _symlink(target, link) -> None:
+    """Create a symlink or skip the test where the OS refuses to."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
+        raise unittest.SkipTest(f"symlinks unavailable: {exc}")
+
+
 class ScheduleTests(unittest.TestCase):
     def test_parser_and_next_day_rollover(self) -> None:
         self.assertEqual(parse_schedule_times("08:00, 18:30,25:99,foo,7:05"), [(7, 5), (8, 0), (18, 30)])
@@ -178,7 +186,7 @@ class ArchiveTests(unittest.TestCase):
             (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n", encoding="utf-8")
             secret = root / "secret"
             secret.write_text("private", encoding="utf-8")
-            os.symlink(secret, theme / "cursors" / "default")
+            _symlink(secret, theme / "cursors" / "default")
             output = root / "export.zip"
             with self.assertRaises(ValueError):
                 export_theme_zip(theme, output)

@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -26,6 +27,7 @@ from cursor_shuffle.cursor_customization import generate_mixed_cursor_theme  # n
 from cursor_shuffle.i18n import Translator  # noqa: E402
 from cursor_shuffle.randomizer import (  # noqa: E402
     CANONICAL_ROLES,
+    bag_draw,
     default_settings,
     detect_conflicts,
     load_settings_file,
@@ -63,6 +65,14 @@ from cursor_shuffle.xcursor import (  # noqa: E402
     parse_xcursor_images,
     prime_thumbnail_cache,
 )
+
+
+def _symlink(target, link) -> None:
+    """Create a symlink or skip the test where the OS refuses to."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
+        raise unittest.SkipTest(f"symlinks unavailable: {exc}")
 
 
 # QWidget/QPixmap tests below need a GUI application even when run standalone.
@@ -149,11 +159,28 @@ for size, xh, yh, delay in frames:
 
 
 def make_fake_win2xcur(directory: Path) -> Path:
+    """Create a fake `win2xcur` executable that works on POSIX and Windows.
+
+    ``convert_with_win2xcur`` runs ``subprocess.run([exe, src, "-o", tmp])``,
+    so a shebang script is only executable on POSIX.  On Windows we keep the
+    extension-less file (so ``find_win2xcur`` discovery still works) but hand
+    the caller a ``.cmd`` shim that launches the same logic via Python.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     script = directory / "win2xcur"
     script.write_text(FAKE_WIN2XCUR_SCRIPT, encoding="utf-8")
     script.chmod(0o755)
-    return script
+    if sys.platform != "win32":
+        return script
+    runnable = directory / "win2xcur.py"
+    runnable.write_text(FAKE_WIN2XCUR_SCRIPT, encoding="utf-8")
+    shim = directory / "win2xcur.cmd"
+    shim.write_text(
+        "@echo off\r\n"
+        f'"{sys.executable}" "%~dp0win2xcur.py" %*\r\n',
+        encoding="utf-8",
+    )
+    return shim
 
 
 def _fake_color_blue(stem: str) -> int:
@@ -318,6 +345,27 @@ class TestShuffleTriggers(unittest.TestCase):
         # at most 2 can differ (the randomised ones), the rest stay on base.
         self.assertLessEqual(len(changed), 2)
 
+    def test_bag_draw_skips_excluded_id_deterministically(self):
+        """The exclusion must not depend on rng luck or bag ordering."""
+        # Excluded id is first in the bag -> the draw must skip it, whatever
+        # order the bag happens to be in.
+        choice, rest = bag_draw(["t0", "t1", "t2"], ["t0", "t1", "t2"], exclude_id="t0")
+        self.assertIn(choice, {"t1", "t2"})
+        self.assertEqual(sorted(rest), sorted({"t0", "t1", "t2"} - {choice}))
+        # Same guarantee when the excluded id is the only stale entry left.
+        choice, _rest = bag_draw(["t0", "t1"], ["t0"], exclude_id="t0")
+        self.assertNotEqual(choice, "t0")
+        # A single-theme pool still has to return something.
+        choice, _rest = bag_draw(["only"], ["only"], exclude_id="only")
+        self.assertEqual(choice, "only")
+
+    def test_whole_theme_draw_never_returns_active_theme(self):
+        # Bag deliberately starts with the active theme: current_id must win.
+        cfg = _settings(active_theme="t0", shuffle_bag=["t0", "t1"])
+        plan = plan_shuffle(_pool(4), cfg, trigger="manual", rng=random.Random(0))
+        self.assertTrue(plan["triggered"])
+        self.assertNotEqual(plan["choice"]["id"], "t0")
+
     def test_per_role_avoid_last_never_reuses_previous_source(self):
         pool2 = _pool(2)
         cfg = _settings(shuffle_triggers=["per_role"], per_role_avoid_last=True)
@@ -330,6 +378,29 @@ class TestShuffleTriggers(unittest.TestCase):
             self.assertNotEqual(
                 second["role_assignments"][role], first["role_assignments"][role], role,
             )
+
+    def test_per_role_avoid_last_ignores_a_rigged_bag(self):
+        """Pre-load every role bag with last draw first: it must be skipped."""
+        cfg = _settings(
+            shuffle_triggers=["per_role"],
+            per_role_avoid_last=True,
+            per_role_last_assignments={role: "t0" for role in CANONICAL_ROLES},
+            role_bags={role: ["t0", "t1", "t2"] for role in CANONICAL_ROLES},
+        )
+        plan = plan_shuffle(_pool(4), cfg, trigger="timer", rng=random.Random(0), now=6000.0)
+        self.assertTrue(plan["triggered"])
+        for role, theme_id in plan["role_assignments"].items():
+            self.assertNotEqual(theme_id, "t0", role)
+
+    def test_per_role_avoid_last_can_be_switched_off(self):
+        cfg = _settings(
+            shuffle_triggers=["per_role"],
+            per_role_avoid_last=False,
+            per_role_last_assignments={role: "t0" for role in CANONICAL_ROLES},
+            role_bags={role: ["t0", "t1", "t2"] for role in CANONICAL_ROLES},
+        )
+        plan = plan_shuffle(_pool(4), cfg, trigger="timer", rng=random.Random(0), now=6000.0)
+        self.assertEqual({tid for tid in plan["role_assignments"].values()}, {"t0"})
 
     def test_cooldown_setting_is_honoured_and_clamped(self):
         cfg = _settings(shuffle_triggers=["timer"], last_random_at=1000.0, auto_cooldown_seconds=0)
@@ -802,7 +873,7 @@ class TestBackupRestore(unittest.TestCase):
         (theme / "cursors").mkdir(parents=True)
         (theme / "index.theme").write_text(f"[Icon Theme]\nName={name}\nInherits=Adwaita\n")
         make_xcursor(theme / "cursors" / "default", size=16)
-        os.symlink("default", theme / "cursors" / "left_ptr")
+        _symlink("default", theme / "cursors" / "left_ptr")
         return theme
 
     def test_create_and_restore_backup_roundtrip(self):
@@ -939,17 +1010,20 @@ class TestMixedThemeAndCursorFix(unittest.TestCase):
             preview.resize(500, 400)
             preview.load_theme(theme, preferred_size=16)  # async by default
             preview.show()
-            import time as _time
-            deadline = _time.time() + 3.0
-            ok = False
-            while _time.time() < deadline:
+            # Pump the event loop until the worker thread delivers the frames.
+            # QTest.qWait keeps the wait cheap and bounded instead of a sleep loop.
+            deadline = time.monotonic() + 5.0
+            tile = None
+            while time.monotonic() < deadline:
                 self.app.processEvents()
-                if preview._tiles and preview._tiles[0][0]._pixmap is not None \
-                        and not preview._tiles[0][0]._pixmap.isNull():
-                    ok = True
-                    break
-                _time.sleep(0.01)
-            self.assertTrue(ok, "async preview decode never populated the tile")
+                if preview._tiles:
+                    tile = preview._tiles[0][0]
+                    if tile._pixmap is not None and not tile._pixmap.isNull():
+                        break
+                QTest.qWait(10)
+            self.assertIsNotNone(tile, "preview never created a tile")
+            self.assertIsNotNone(tile._pixmap, "async preview decode never populated the tile")
+            self.assertFalse(tile._pixmap.isNull())
             self.assertIn("16x16", preview._tiles[0][0].toolTip())
             preview.close()
 

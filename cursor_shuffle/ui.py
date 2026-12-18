@@ -30,6 +30,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
+    QEnterEvent,
     QFont,
     QIcon,
     QImage,
@@ -110,6 +111,7 @@ from .xcursor import (
     scan_themes,
 )
 from .windows_cursor import (
+    WIN2XCUR_SETUP_COMMANDS,
     WindowsImportCancelled,
     WindowsImportResult,
     Win2xcurNotFoundError,
@@ -472,7 +474,8 @@ class CursorPreviewTile(QFrame):
     def enterEvent(self, event: QEvent) -> None:
         if self._display_pixmap is not None and not self._display_pixmap.isNull():
             self.setCursor(QCursor(self._display_pixmap, self._display_hotspot.x(), self._display_hotspot.y()))
-        super().enterEvent(event)
+        if isinstance(event, QEnterEvent):
+            super().enterEvent(event)
         self._start_animation()
 
     def leaveEvent(self, event: QEvent) -> None:
@@ -498,7 +501,7 @@ class CheckerboardCanvas(QWidget):
         self.setMinimumSize(size, size)
         self._source_pixmap = QPixmap()
         self._source_hotspot = QPoint(0, 0)
-        self._scaled_cache: tuple[QPixmap, QPoint] | None = None
+        self._scaled_cache: tuple[QPixmap, int, int] | None = None
         self.setMouseTracking(True)
 
     def set_cursor_frame(self, pixmap: QPixmap, xhot: int, yhot: int) -> None:
@@ -507,11 +510,11 @@ class CheckerboardCanvas(QWidget):
         self._scaled_cache = None
         self.update()
 
-    def _scaled_for_display(self) -> tuple[QPixmap, QPoint]:
+    def _scaled_for_display(self) -> tuple[QPixmap, int, int]:
         if self._scaled_cache is not None:
             return self._scaled_cache
         if self._source_pixmap.isNull():
-            return QPixmap(), QPoint(0, 0)
+            return QPixmap(), 0, 0
         available_w = max(1, self.width() - 10)
         available_h = max(1, self.height() - 10)
         factor = min(
@@ -527,8 +530,9 @@ class CheckerboardCanvas(QWidget):
         )
         sx = scaled.width() / max(1, self._source_pixmap.width())
         sy = scaled.height() / max(1, self._source_pixmap.height())
-        hotspot = QPoint(round(self._source_hotspot.x() * sx), round(self._source_hotspot.y() * sy))
-        self._scaled_cache = (scaled, hotspot)
+        hx = round(self._source_hotspot.x() * sx)
+        hy = round(self._source_hotspot.y() * sy)
+        self._scaled_cache = (scaled, hx, hy)
         return self._scaled_cache
 
     def paintEvent(self, event: Any) -> None:
@@ -539,7 +543,7 @@ class CheckerboardCanvas(QWidget):
             for x in range(0, self.width(), tile):
                 if (x // tile + y // tile) % 2:
                     painter.fillRect(x, y, tile, tile, QColor("#dddddd"))
-        pixmap, _hotspot = self._scaled_for_display()
+        pixmap, _hx, _hy = self._scaled_for_display()
         if not pixmap.isNull():
             painter.drawPixmap((self.width() - pixmap.width()) // 2, (self.height() - pixmap.height()) // 2, pixmap)
 
@@ -548,11 +552,12 @@ class CheckerboardCanvas(QWidget):
         super().resizeEvent(event)
 
     def enterEvent(self, event: QEvent) -> None:
-        pixmap, hotspot = self._scaled_for_display()
+        pixmap, hx, hy = self._scaled_for_display()
         if not pixmap.isNull():
             self.setAttribute(Qt.WidgetAttribute.WA_SetCursor, True)
-            self.setCursor(QCursor(pixmap, hotspot.x(), hotspot.y()))
-        super().enterEvent(event)
+            self.setCursor(QCursor(pixmap, hx, hy))
+        if isinstance(event, QEnterEvent):
+            super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         self.unsetCursor()
@@ -600,7 +605,8 @@ class CursorPreviewWidget(QWidget):
         super().__init__(parent)
         self.i18n = i18n
         self.inherit_enabled = inherit_enabled
-        self._tiles: list[tuple[str, CursorPreviewTile]] = []
+        # Each entry is (tile, role) so callers can reach the widget directly.
+        self._tiles: list[tuple[CursorPreviewTile, str]] = []
         self._workers: dict[int, _PreviewWorker] = {}
         self._generation = 0
         self._loaded_key: tuple[str, int, bool] | None = None
@@ -621,7 +627,7 @@ class CursorPreviewWidget(QWidget):
         workers = list(self._workers.items())
         for _generation, worker in workers:
             worker.requestInterruption()
-        for _role, tile in self._tiles:
+        for tile, _role in self._tiles:
             tile.clear_frames()
         while self._grid.count():
             item = self._grid.takeAt(0)
@@ -660,11 +666,11 @@ class CursorPreviewWidget(QWidget):
                 role, theme_dir, preferred_size=preferred_size, defer_load=True
             )
             tile.clicked.connect(self.tile_clicked)
-            self._tiles.append((role, tile))
+            self._tiles.append((tile, role))
             self._grid.addWidget(tile, index // 5, index % 5)
 
         if not async_decode:
-            for role, tile in self._tiles:
+            for tile, role in self._tiles:
                 tile.set_frames(extract_preview_frames(theme_dir, role, preferred_size))
             return
         worker = _PreviewWorker(generation, theme_dir, roles, preferred_size, self)
@@ -672,13 +678,15 @@ class CursorPreviewWidget(QWidget):
         worker.completed.connect(self._on_decoded)
         worker.failed.connect(self._on_decode_failed)
         worker.finished.connect(lambda g=generation: self._workers.pop(g, None))
-        worker.finished.connect(worker.deleteLater)
+        # The worker is parented to this widget, so Qt frees it with us.
+        # Calling deleteLater() from inside its own finished() signal deletes
+        # the still-shared QThread object and crashes the next event loop pass.
         worker.start()
 
     def _on_decoded(self, generation: int, decoded: object) -> None:
         if generation != self._generation:
             return
-        by_role = {tile.role: tile for _role, tile in self._tiles}
+        by_role = {role: tile for tile, role in self._tiles}
         for role, frames in decoded:  # type: ignore[union-attr]
             tile = by_role.get(role)
             if tile is not None:
@@ -1397,9 +1405,31 @@ class MainWindow(QMainWindow):
             checked = {theme["id"] for theme in self._themes if theme.get("user")}
         else:
             checked = set(self._settings.get("random_included", []))
+            if not checked and not self._settings.get("random_included_initialized", False):
+                # First run in "selected" mode: pre-check the user themes so
+                # shuffling works out of the box.  An explicitly emptied pool
+                # is left alone because that sets the initialized flag.
+                checked = {t["id"] for t in self._themes if t.get("user")}
+                self._settings["random_included"] = sorted(checked)
+                self._settings["random_included_initialized"] = True
+                save_settings_file(self._settings)
         self._model.set_themes(self._themes, checked)
         self._update_random_menu()
         self._update_pin_combos()
+
+    def _on_pool_model_changed(self, *_args: object) -> None:
+        """Persist the shuffle pool when a library checkbox is toggled."""
+        checked = self._model.checked_ids()
+        # Checkbox edits only make sense against an explicit selection, so
+        # switch away from the "all"/"user_only" presets when one is toggled.
+        self._settings["random_pool_mode"] = "selected"
+        self._settings["random_included"] = sorted(checked)
+        self._settings["random_included_initialized"] = True
+        # A changed pool invalidates the shuffle bag, otherwise stale ids can
+        # keep resurfacing while newly checked themes are ignored.
+        self._settings["shuffle_bag"] = []
+        save_settings_file(self._settings)
+        self._update_random_menu()
 
     def _update_random_menu(self) -> None:
         if self._random_menu_btn.menu() is None:
@@ -1408,7 +1438,9 @@ class MainWindow(QMainWindow):
         self._random_menu_btn.setText(f"{tr('shuffle_pool')} ({count}) ▾")
 
     def _apply_pool_selection(self, checked: set[str]) -> None:
+        self._settings["random_pool_mode"] = "selected"
         self._settings["random_included"] = sorted(checked)
+        self._settings["random_included_initialized"] = True
         self._settings["shuffle_bag"] = []
         save_settings_file(self._settings)
         self._model.set_themes(self._themes, checked)

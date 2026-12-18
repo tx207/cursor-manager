@@ -371,9 +371,15 @@ def get_shuffle_pool(themes: list[dict], settings: dict) -> list[dict]:
     if mode == "user_only":
         return [t for t in themes if t.get("user", False)]
     # "selected"
-    included = set(settings.get("random_included", []) or [])
-    if not included and not settings.get("random_included_initialized", False):
-        # First run: default to all user themes
+    included = set(settings.get("random_included") or [])
+    if (
+        not included
+        and "random_included" not in settings
+        and not settings.get("random_included_initialized", False)
+    ):
+        # First run: default to all user themes.  An explicitly stored empty
+        # list means the user cleared the pool — never fall back to unchecked
+        # themes in that case.
         included = {t["id"] for t in themes if t.get("user", False)}
     return [t for t in themes if t["id"] in included]
 
@@ -402,7 +408,16 @@ def bag_draw(
         if item != exclude_id:
             choice = bag.pop(i)
             return choice, bag
-    # Only excluded item left — take it anyway (single-theme pool)
+    # Only the excluded item is left in the bag.  Restart the cycle from the
+    # other pool members before falling back to a repeat, otherwise the active
+    # theme is redrawn even though fresh alternatives exist.
+    alternatives = [x for x in pool_ids if x != exclude_id]
+    if alternatives:
+        bag = alternatives.copy()
+        rng.shuffle(bag)
+        choice = bag.pop(0)
+        return choice, bag
+    # Single-theme pool: repeating is the only option.
     choice = bag.pop(0)
     return choice, bag
 
