@@ -15,6 +15,9 @@ finish-args:
   - --filesystem=xdg-config/gtk-3.0:create
   - --filesystem=xdg-config/gtk-4.0:create
   - --filesystem=xdg-config/autostart
+  - --filesystem=xdg-config/cursor-shuffle:create
+  - --filesystem=xdg-cache/cursor-shuffle:create
+  - --filesystem=~/.icons:create
   - --filesystem=xdg-run/dconf
   - --filesystem=~/.config/dconf:rw
   - --talk-name=ca.desrt.dconf
@@ -78,5 +81,4 @@ modules:
     sources:
       - type: git
         url: https://github.com/tx207/cursor-shuffle.git
-        tag: v1.0.0
-        commit: cf3dab3fb621cf009a694b10e26b8bd36ab903b5
+        tag: v1.1.0

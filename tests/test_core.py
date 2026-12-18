@@ -122,8 +122,9 @@ class TestCursorShuffle(unittest.TestCase):
             )
 
             self.assertTrue(custom_id.startswith("CursorShuffle-"))
-            self.assertEqual((custom_path / "cursors" / "default").read_bytes(), replacement)
-            self.assertEqual((custom_path / "cursors" / "left_ptr").read_bytes(), replacement)
+            self.assertEqual((custom_path / "cursors" / "default").read_bytes(), original_default)
+            self.assertEqual((custom_path / "cursors" / "left_ptr").read_bytes(), original_default)
+            self.assertEqual((custom_path / "cursors" / "pointer").read_bytes(), replacement)
             self.assertEqual((cursors / "default").read_bytes(), original_default)
 
     def test_shuffle_bag_non_repeating(self) -> None:

@@ -1,20 +1,10 @@
-"""Import Windows cursor packs (.cur / .ani) by delegating conversion to win2xcur.
+"""Import Windows ``.cur``/``.ani`` packs on Linux and Windows.
 
-Cursor Shuffle intentionally does NOT ship its own .cur/.ani -> Xcursor
-binary converter: hand-rolled parsers are exactly where hotspot drift,
-lost .ani frames/delays and broken PNG frames creep in. Instead:
-
-* conversion is performed by the external ``win2xcur`` tool (the maintained
-  community converter; it preserves hotspots and animation delays), located
-  via :func:`find_win2xcur` — ``shutil.which`` first, then the well-known
-  install locations, because a GNOME-launched AppImage often does not
-  inherit the terminal ``$PATH``;
-* this module keeps only the theme-level logic around it: reading
-  ``install.inf``, mapping the 15 canonical Xcursor roles, generating the
-  alias symlinks and ``index.theme``, and installing the theme atomically;
-* every produced file is validated as a real Xcursor header before install
-  (win2xcur exits 0 even when an individual file fails, so the exit code
-  alone is never trusted).
+Windows installs the original files directly into the shared theme layout;
+no converter, symlink privilege or administrator rights are required.  Linux
+uses the external ``win2xcur`` converter to produce standard Xcursor files.
+Both paths validate inputs, map the 15 canonical roles and install
+atomically under ``index.theme`` + ``cursors/``.
 """
 
 from __future__ import annotations
@@ -22,8 +12,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -47,10 +39,26 @@ __all__ = [
     "find_win2xcur",
     "map_windows_filename",
     "parse_install_inf",
+    "parse_windows_cursor",
+    "validate_windows_cursor_bytes",
     "win2xcur_search_paths",
 ]
 
 ProgressCallback = object  # callable(int, str) | None — kept loose for typing ease
+
+
+def parse_windows_cursor(filepath: Path, preferred_size: int = 24):
+    """Lazy re-export of the native CUR/ANI preview decoder."""
+    from .cur_image import parse_windows_cursor as decoder
+
+    return decoder(Path(filepath), preferred_size)
+
+
+def validate_windows_cursor_bytes(data: bytes) -> bool:
+    """Lazy re-export of structural CUR/ANI validation."""
+    from .cur_image import validate_windows_cursor_bytes as validator
+
+    return validator(data)
 
 
 class WindowsImportCancelled(Exception):
@@ -65,6 +73,7 @@ class WindowsImportResult:
     roles_found: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     converted_files: int = 0
+    copied_files: int = 0
 
 
 # Standard Xcursor alias symlinks per canonical anchor (relative targets).
@@ -124,19 +133,26 @@ _WINDOWS_ROLE_MAP: dict[str, str] = {
     "unavailiable": "not-allowed",
     "notallowed": "not-allowed",
     "sizens": "size_ver",
+    "sizever": "size_ver",
     "vert": "size_ver",
     "vertical": "size_ver",
     "sizevertical": "size_ver",
     "sizewe": "size_hor",
+    "sizehor": "size_hor",
     "horz": "size_hor",
     "horizontal": "size_hor",
     "sizehorizontal": "size_hor",
     "sizensw": "size_fdiag",
+    "sizenwse": "size_fdiag",
+    "sizefdiag": "size_fdiag",
     "dgn1": "size_fdiag",
     "sizendiag": "size_fdiag",
     "sizenesw": "size_bdiag",
+    "sizebdiag": "size_bdiag",
     "dgn2": "size_bdiag",
     "move": "fleur",
+    "fleur": "fleur",
+    "sizeall": "fleur",
     "uparrow": "up-arrow",
     "alternate": "up-arrow",
     "up": "up-arrow",
@@ -199,23 +215,47 @@ def map_windows_filename(filename: str) -> str | None:
 # install.inf parsing
 # ---------------------------------------------------------------------------
 
-def parse_install_inf(inf_path: Path) -> tuple[str | None, dict[str, str]]:
-    """Return ``(display_name, role -> filename)`` parsed from a Windows .inf."""
+def _decode_inf(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:200]:
+        # Common INF files are UTF-16 without a BOM.
+        encoding = "utf-16-le" if raw[1:2] == b"\x00" else "utf-16-be"
+        return raw.decode(encoding, errors="replace")
     try:
-        raw = inf_path.read_bytes()
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _strip_inf_comment(line: str) -> str:
+    quoted = False
+    for index, char in enumerate(line):
+        if char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            return line[:index]
+    return line
+
+
+def parse_install_inf(inf_path: Path) -> tuple[str | None, dict[str, str]]:
+    """Return ``(display_name, canonical role -> filename)`` from an INF.
+
+    Both real registry-style scheme entries and simple ``Role=file.cur``
+    assignments are supported.  ``[Strings]`` may appear before or after its
+    references, and UTF-8, UTF-16 and cp1252 files are accepted.
+    """
+    try:
+        text = _decode_inf(Path(inf_path).read_bytes())
     except OSError:
         return None, {}
-    text = raw.decode("utf-8-sig", errors="replace")
-    if "\ufffd" in text:
-        text = raw.decode("cp1252", errors="replace")
 
-    # Pass 1: split into (section, line) pairs and collect [Strings].
     entries: list[tuple[str, str]] = []
     strings: dict[str, str] = {}
     section = ""
     for raw_line in text.splitlines():
-        line = raw_line.strip().rstrip(";")
-        if not line or line.startswith(";"):
+        line = _strip_inf_comment(raw_line).strip()
+        if not line:
             continue
         if line.startswith("[") and "]" in line:
             section = line[1:line.index("]")].strip().lower()
@@ -226,37 +266,55 @@ def parse_install_inf(inf_path: Path) -> tuple[str | None, dict[str, str]]:
             strings[key.strip().upper()] = value.strip().strip('"')
 
     def substitute(value: str) -> str:
-        def _rep(m: re.Match) -> str:
-            return strings.get(m.group(1).upper(), m.group(0))
-        return re.sub(r"%([^%]+)%", _rep, value)
+        result = value.strip().strip('"')
+        for _ in range(5):
+            replaced = re.sub(
+                r"%([^%]+)%",
+                lambda match: strings.get(match.group(1).upper(), match.group(0)),
+                result,
+            )
+            if replaced == result:
+                break
+            result = replaced
+        return result.strip().strip('"')
 
-    # Pass 2: resolve registry entries / simple assignments with full strings.
     role_files: dict[str, str] = {}
     display_name: str | None = None
-    for entry_section, line in entries:
-        if entry_section == "strings":
-            continue
-        quoted = re.findall(r'"([^"]*)"', line)
-        if quoted and any("cursors" in q.lower() and "schemes" in q.lower() for q in quoted):
-            # Registry entry: HKLM,"...\\Cursors\\Schemes","<Role>",flags,"%VAR%"
-            if len(quoted) >= 4:
-                role = quoted[2]
-                filename = substitute(quoted[3])
-                if role and filename:
-                    role_files[role] = filename
-        elif "=" in line and not line.startswith("["):
-            # Simple Role=file.cur
-            role, filename = line.split("=", 1)
-            role = role.strip()
-            filename = substitute(filename.strip().strip('"'))
-            if role and filename:
-                role_files[role] = filename
-        elif entry_section == "default" and "=" in line:
-            # Sometimes display name is in [Default]
-            key, value = line.split("=", 1)
-            if key.strip().lower() in ("name", "displayname", "description"):
-                display_name = substitute(value.strip().strip('"'))
 
+    def assign(role_name: str, filename: str) -> None:
+        role = map_windows_filename(role_name)
+        filename = substitute(filename)
+        if role and filename.lower().endswith((".cur", ".ani")) and role not in role_files:
+            role_files[role] = filename
+
+    for entry_section, line in entries:
+        if "=" in line:
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if entry_section == "default" and key.lower() in ("name", "displayname", "description"):
+                display_name = substitute(value)
+                continue
+            if entry_section == "strings":
+                # Some simple packs put Role=file.cur directly in [Strings].
+                assign(key, value)
+                continue
+            if not line.lstrip().lower().startswith(("hklm,", "hkcu,", "hkcr,")):
+                assign(key, value)
+
+        quoted = re.findall(r'"([^"]*)"', line)
+        if len(quoted) >= 3 and "cursors" in quoted[0].lower() and "schemes" in quoted[0].lower():
+            # HKLM,"...\\Cursors\\Schemes","Arrow",flags,"Arrow.cur"
+            role_name, value = quoted[1], substitute(quoted[-1])
+            if _normalise_key(role_name) in ("", "default") and not value.lower().endswith((".cur", ".ani")):
+                display_name = display_name or value
+            else:
+                assign(role_name, value)
+
+    if display_name is None:
+        for key in ("S_NAME", "NAME", "THEMENAME", "DISPLAYNAME"):
+            if strings.get(key):
+                display_name = substitute(strings[key])
+                break
     return display_name, role_files
 
 
@@ -315,7 +373,11 @@ WIN2XCUR_SETUP_COMMANDS: dict[str, tuple[str, ...]] = {
         "pipx install win2xcur",
     ),
     "generic": (
-        "# Install ImageMagick (libMagickWand) and pipx for your distro",
+        "# Install ImageMagick and pipx, then run: pipx install win2xcur",
+        "pipx install win2xcur",
+    ),
+    "other": (
+        "# Install ImageMagick and pipx, then run: pipx install win2xcur",
         "pipx install win2xcur",
     ),
 }
@@ -348,6 +410,8 @@ class Win2xcurConversionError(Exception):
     def __init__(self, file: Path, message: str) -> None:
         self.file = file
         self.message = message
+        if "magickwand" in message.lower() and "imagemagick" not in message.lower():
+            message = f"ImageMagick/libMagickWand is unavailable: {message}"
         super().__init__(f"win2xcur failed for {file}: {message}")
 
 
@@ -380,30 +444,44 @@ def convert_with_win2xcur(src: Path, dest: Path, win2xcur_path: Path | None = No
         if result.returncode != 0:
             raise Win2xcurConversionError(src, result.stderr.strip() or result.stdout.strip())
 
-        # Find the generated cursor file (should be named after the role)
-        generated = list(tmp_path.glob("*.cursor")) + list(tmp_path.glob("*"))
+        generated = sorted(path for path in tmp_path.rglob("*") if path.is_file())
         if not generated:
-            raise Win2xcurConversionError(src, "no output file produced")
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise Win2xcurConversionError(src, detail or "no output file produced")
 
-        # Use the first valid Xcursor file
-        for gen in generated:
-            if validate_xcursor_header(gen):
+        for generated_file in generated:
+            if validate_xcursor_header(generated_file):
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(gen), str(dest))
+                shutil.move(str(generated_file), str(dest))
                 return
 
-        raise Win2xcurConversionError(src, "no valid Xcursor output")
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise Win2xcurConversionError(src, detail or "no valid Xcursor output")
 
 
 def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
     with zipfile.ZipFile(zip_path) as archive:
-        for member in archive.infolist():
-            target = (dest / member.filename).resolve()
+        members = archive.infolist()
+        for member in members:
+            name = member.filename.replace("\\", "/")
+            mode = member.external_attr >> 16
+            if (
+                not name
+                or "\x00" in name
+                or name.startswith("/")
+                or re.match(r"^[A-Za-z]:", name)
+                or ".." in name.split("/")
+                or stat.S_ISLNK(mode)
+            ):
+                raise ValueError(tr("zip_unsafe_path"))
+            target = (dest / name).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise ValueError(tr("zip_unsafe_path"))
-        archive.extractall(dest)
+        # Validate every member before writing any of them.  extractall() is
+        # used only after symlink entries and traversal paths were rejected.
+        archive.extractall(dest, members=members)
 
 
 def _find_pack_group(root: Path) -> tuple[Path, list[Path], Path | None]:
@@ -450,6 +528,88 @@ def _unique_theme_dirname(install_root: Path, base: str) -> str:
     raise ValueError(tr("win_pack_no_dirname", base=repr(base)))
 
 
+def _prepare_windows_pack(source: Path, tmp_path: Path) -> tuple[dict[str, Path], str | None, str]:
+    """Extract and map a pack without writing to the destination."""
+    source = Path(source).expanduser().resolve()
+    if not source.exists():
+        raise ValueError(tr("import_source_missing", path=source))
+
+    if source.is_file() and source.suffix.lower() == ".zip":
+        search_root = tmp_path / "src"
+        _safe_extract_zip(source, search_root)
+        default_base = source.stem
+    elif source.is_dir():
+        search_root = source
+        default_base = source.name
+    elif source.is_file() and source.suffix.lower() in (".cur", ".ani"):
+        search_root = source.parent
+        default_base = source.stem
+    else:
+        raise ValueError(tr("win_import_bad_source"))
+
+    if source.is_file() and source.suffix.lower() in (".cur", ".ani"):
+        group_files = [source]
+        inf_path = next(
+            (path for path in search_root.iterdir() if path.is_file() and path.name.lower() == "install.inf"),
+            None,
+        )
+    else:
+        _group_dir, group_files, inf_path = _find_pack_group(search_root)
+
+    inf_display, inf_roles = parse_install_inf(inf_path) if inf_path is not None else (None, {})
+    by_basename = {path.name.lower(): path for path in group_files}
+    role_to_file: dict[str, Path] = {}
+    for role, filename in inf_roles.items():
+        basename = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        found = by_basename.get(basename)
+        if found is not None and role not in role_to_file:
+            role_to_file[role] = found
+
+    for cursor_file in group_files:
+        if cursor_file in role_to_file.values():
+            continue
+        role = map_windows_filename(cursor_file.name)
+        if role and role not in role_to_file:
+            role_to_file[role] = cursor_file
+
+    missing = [role for role in CANONICAL_ROLES if role not in role_to_file]
+    if missing and len(group_files) >= len(missing):
+        numeric: list[tuple[int, Path]] = []
+        for cursor_file in group_files:
+            match = re.fullmatch(r"(\d+)", _normalise_key(cursor_file.stem))
+            if match:
+                numeric.append((int(match.group(1)), cursor_file))
+        if numeric and len(numeric) == len(group_files):
+            numeric.sort(key=lambda item: item[0])
+            for number, cursor_file in numeric:
+                index = number - 1
+                if 0 <= index < len(CANONICAL_ROLES):
+                    role = CANONICAL_ROLES[index]
+                    if role not in role_to_file:
+                        role_to_file[role] = cursor_file
+
+    if not role_to_file:
+        raise ValueError(tr("win_import_unmapped"))
+    return role_to_file, inf_display, default_base
+
+
+def _validate_source_cursor(path: Path) -> None:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(tr("win_import_invalid_file", name=path.name)) from exc
+    if not validate_windows_cursor_bytes(data):
+        raise ValueError(tr("win_import_invalid_file", name=path.name))
+
+
+def _link_or_copy(target: str, link: Path) -> None:
+    """Prefer relative symlinks on Linux; copy where symlinks are unavailable."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        shutil.copy2(link.parent / target, link)
+
+
 def build_windows_theme(
     source: Path,
     install_root: Path,
@@ -457,143 +617,108 @@ def build_windows_theme(
     progress=None,
     theme_name: str | None = None,
     win2xcur_path: Path | None = None,
+    native: bool | None = None,
 ) -> WindowsImportResult:
-    """Convert a Windows cursor pack (zip / folder / single file) into an
-    Xcursor theme installed under ``install_root``."""
-    def report(pct: int, message: str) -> None:
+    """Install a ZIP/folder/single CUR/ANI pack atomically.
+
+    ``native=True`` keeps original Windows files.  By default native mode is
+    selected only on Windows; Linux converts to Xcursor with win2xcur.
+    """
+    def report(percent: int, message: str) -> None:
         if progress is not None:
-            progress(pct, message)
+            progress(percent, message)
 
+    native = sys.platform == "win32" if native is None else native
     warnings: list[str] = []
-
     with tempfile.TemporaryDirectory(prefix="cursor-shuffle-win-import-") as tmp:
         tmp_path = Path(tmp)
-        staging: Path | None = None
-        source = Path(source).expanduser().resolve()
-        if not source.exists():
-            raise ValueError(tr("import_source_missing", path=source))
-
-        win2xcur_exe = Path(win2xcur_path).expanduser() if win2xcur_path else find_win2xcur()
-        if win2xcur_exe is None:
-            raise Win2xcurNotFoundError(
-                ["$PATH (shutil.which)", *[str(p) for p in win2xcur_search_paths()]]
-            )
-        report(2, tr("win_import_using", path=win2xcur_exe))
-
         report(3, tr("win_import_reading"))
-        if source.is_file() and source.suffix.lower() == ".zip":
-            staging = tmp_path / "src"
-            _safe_extract_zip(source, staging)
-            search_root = staging
-            default_base = source.stem
-        elif source.is_dir():
-            search_root = source
-            default_base = source.name
-        elif source.is_file():
-            search_root = source.parent
-            default_base = source.stem
-        else:
-            raise ValueError(tr("win_import_bad_source"))
+        role_to_file, inf_display, default_base = _prepare_windows_pack(Path(source), tmp_path)
+        for source_file in role_to_file.values():
+            _validate_source_cursor(source_file)
 
-        if source.is_file() and source.suffix.lower() in (".cur", ".ani"):
-            group_files = [source]
-            inf_path = next(
-                (p for p in search_root.iterdir() if p.is_file() and p.name.lower() == "install.inf"),
-                None,
-            )
-        else:
-            _group_dir, group_files, inf_path = _find_pack_group(search_root)
+        win2xcur_exe: Path | None = None
+        if not native:
+            win2xcur_exe = Path(win2xcur_path).expanduser() if win2xcur_path else find_win2xcur()
+            if win2xcur_exe is None:
+                raise Win2xcurNotFoundError(
+                    ["$PATH (shutil.which)", *[str(path) for path in win2xcur_search_paths()]]
+                )
+            report(2, tr("win_import_using", path=win2xcur_exe))
 
-        inf_display: str | None = None
-        inf_roles: dict[str, str] = {}
-        if inf_path is not None:
-            inf_display, inf_roles = parse_install_inf(inf_path)
-
-        by_basename = {f.name.lower(): f for f in group_files}
-        role_to_file: dict[str, Path] = {}
-        for role, filename in inf_roles.items():
-            found = by_basename.get(Path(filename).name.lower())
-            if found is not None and role not in role_to_file:
-                role_to_file[role] = found
-
-        for cursor_file in group_files:
-            if cursor_file in role_to_file.values():
-                continue
-            role = map_windows_filename(cursor_file.name)
-            if role and role not in role_to_file:
-                role_to_file[role] = cursor_file
-
-        # Numeric files (01.cur .. 15.cur) in scheme order, as a last resort.
-        missing = [r for r in CANONICAL_ROLES if r not in role_to_file]
-        if missing and len(group_files) >= len(missing):
-            numeric = []
-            for f in group_files:
-                m = re.fullmatch(r"(\d+)", _normalise_key(f.stem))
-                if m:
-                    numeric.append((int(m.group(1)), f))
-            if numeric and len(numeric) == len(group_files):
-                numeric.sort(key=lambda item: item[0])
-                order = ["default", "help", "progress", "wait", "crosshair", "text",
-                         "pencil", "not-allowed", "size_ver", "size_hor", "size_fdiag",
-                         "size_bdiag", "fleur", "up-arrow", "pointer"]
-                for _num, f in numeric:
-                    idx = _num - 1
-                    if 0 <= idx < len(order) and order[idx] not in role_to_file:
-                        role_to_file[order[idx]] = f
-
-        if not role_to_file:
-            raise ValueError(tr("win_import_unmapped"))
-
-        display_name = (theme_name or inf_display or default_base.replace("-", " ").strip()
-                        or "Windows Cursor Theme")
+        display_name = (
+            theme_name
+            or inf_display
+            or default_base.replace("-", " ").strip()
+            or "Windows Cursor Theme"
+        )
         dir_base = _sanitise_dir_name(theme_name or inf_display or default_base)
-
+        install_root = Path(install_root)
         install_root.mkdir(parents=True, exist_ok=True)
         theme_id = _unique_theme_dirname(install_root, dir_base)
         staging_theme = Path(tempfile.mkdtemp(prefix=f".{theme_id}-", dir=install_root))
         dest_theme = install_root / theme_id
         converted = 0
+        copied = 0
         try:
             cursors_dir = staging_theme / "cursors"
             cursors_dir.mkdir()
-            ordered_roles = [r for r in CANONICAL_ROLES if r in role_to_file]
-            total = len(ordered_roles)
+            ordered_roles = [role for role in CANONICAL_ROLES if role in role_to_file]
+            total = max(1, len(ordered_roles))
             for index, role in enumerate(ordered_roles):
-                src_file = role_to_file[role]
-                report(
-                    5 + int(80 * index / max(1, total)),
-                    tr("win_import_converting", name=src_file.name, role=role),
-                )
-                dest_file = cursors_dir / role
-                convert_with_win2xcur(src_file, dest_file, win2xcur_path=win2xcur_exe)
-                converted += 1
+                source_file = role_to_file[role]
+                report(5 + int(80 * index / total), tr("win_import_converting", name=source_file.name, role=role))
+                if native:
+                    destination = cursors_dir / f"{role}{source_file.suffix.lower()}"
+                    shutil.copy2(source_file, destination)
+                    copied += 1
+                else:
+                    convert_with_win2xcur(source_file, cursors_dir / role, win2xcur_path=win2xcur_exe)
+                    converted += 1
 
-            # Guarantee the full 15-role set: missing anchors fall back to default.
-            anchored = [r for r in CANONICAL_ROLES if (cursors_dir / r).exists()]
-            if not anchored:
-                raise ValueError(tr("win_import_no_cursor_created"))
-            fallback = "default" if "default" in anchored else anchored[0]
-            if fallback != "default":
-                warnings.append(tr("win_import_missing_default", fallback=fallback))
-            for role in CANONICAL_ROLES:
-                if not (cursors_dir / role).exists():
-                    os.symlink(fallback, cursors_dir / role)
-                    warnings.append(tr("win_import_missing_role", role=role, fallback=fallback))
-
-            for anchor, aliases in SYMLINK_ALIASES.items():
-                if not (cursors_dir / anchor).exists():
-                    continue
-                for alias in aliases:
-                    link = cursors_dir / alias
-                    if link.exists() or link.is_symlink():
+            if native:
+                fallback_role = "default" if "default" in role_to_file else ordered_roles[0]
+                fallback_source = role_to_file[fallback_role]
+                if fallback_role != "default":
+                    warnings.append(tr("win_import_missing_default", fallback=fallback_role))
+                for role in CANONICAL_ROLES:
+                    destination = cursors_dir / f"{role}{fallback_source.suffix.lower()}"
+                    if role in role_to_file or destination.exists():
                         continue
-                    os.symlink(anchor, link)
+                    # Preserve each role's own extension when present; only
+                    # missing roles inherit the fallback file and suffix.
+                    shutil.copy2(fallback_source, destination)
+                    copied += 1
+                    warnings.append(tr("win_import_missing_role", role=role, fallback=fallback_role))
+            else:
+                anchored = [role for role in CANONICAL_ROLES if (cursors_dir / role).exists()]
+                if not anchored:
+                    raise ValueError(tr("win_import_no_cursor_created"))
+                fallback = "default" if "default" in anchored else anchored[0]
+                if fallback != "default":
+                    warnings.append(tr("win_import_missing_default", fallback=fallback))
+                for role in CANONICAL_ROLES:
+                    link = cursors_dir / role
+                    if not link.exists() and not link.is_symlink():
+                        _link_or_copy(fallback, link)
+                        warnings.append(tr("win_import_missing_role", role=role, fallback=fallback))
+                for anchor, aliases in SYMLINK_ALIASES.items():
+                    if not (cursors_dir / anchor).exists():
+                        continue
+                    for alias in aliases:
+                        link = cursors_dir / alias
+                        if not link.exists() and not link.is_symlink():
+                            _link_or_copy(anchor, link)
 
             report(90, tr("win_import_making_index"))
+            platform = "Windows" if native else "Linux"
+            cursor_format = "cur-ani" if native else "xcursor"
             (staging_theme / "index.theme").write_text(
                 "[Icon Theme]\n"
                 f"Name={display_name}\n"
-                f"Comment={tr('win_import_comment')}\n",
+                f"Comment={tr('win_import_comment')}\n"
+                f"Platform={platform}\n"
+                f"CursorFormat={cursor_format}\n",
                 encoding="utf-8",
             )
             report(95, tr("win_import_installing"))
@@ -608,11 +733,12 @@ def build_windows_theme(
             theme_id=theme_id,
             theme_path=dest_theme,
             display_name=display_name,
-            roles_found=[r for r in CANONICAL_ROLES if r in role_to_file],
-            warnings=list(warnings),
+            roles_found=ordered_roles,
+            warnings=warnings,
             converted_files=converted,
+            copied_files=copied,
         )
 
 
-# Descriptive alias: the UI calls this "import", tests/callers may say "convert".
+# Descriptive alias retained for callers that use "convert" terminology.
 convert_windows_pack = build_windows_theme

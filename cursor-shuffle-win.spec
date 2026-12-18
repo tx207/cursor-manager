@@ -22,7 +22,6 @@ a = Analysis(
         'PySide6.QtNetwork',
         'PySide6.QtSvg',
         'PySide6.QtWidgets',
-        'PySide6.QtDBus',  # For Flatpak portal (not used on Windows but harmless)
         'winreg',
         'ctypes.wintypes',
     ],
@@ -62,9 +61,9 @@ a = Analysis(
         'PySide6.QtOpenGLWidgets',
         'PySide6.QtXml',
         'PySide6.QtTest',
-        # Linux-specific modules
+        'PySide6.QtDBus',
+        # Linux-only runtime integration (never selected on Windows).
         'cursor_shuffle.gnome_cursor_theme',
-        'cursor_shuffle.distro_info',
     ],
     noarchive=False,
     optimize=1,
@@ -84,7 +83,6 @@ exe = EXE(
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
-    target_arch='x64',
     codesign_identity=None,
     entitlements_file=None,
     icon='data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.ico' if Path('data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.ico').exists() else None,

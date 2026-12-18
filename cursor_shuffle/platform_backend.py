@@ -301,13 +301,26 @@ class LinuxBackend:
         return cmd
 
     # --- GNOME Global Shortcut ---
+    @staticmethod
+    def _gnome_shortcut(shortcut: str) -> str:
+        if "<" in shortcut:
+            return shortcut
+        modifiers = {"ctrl": "Primary", "control": "Primary", "alt": "Alt", "shift": "Shift", "super": "Super", "win": "Super"}
+        parts = [part.strip() for part in shortcut.split("+") if part.strip()]
+        if not parts:
+            return shortcut
+        key = parts[-1].lower()
+        prefix = "".join(f"<{modifiers[part.lower()]}>" for part in parts[:-1] if part.lower() in modifiers)
+        return f"{prefix}{key}"
+
     def set_global_shortcut(self, shortcut: str) -> tuple[bool, str]:
-        # Parse GNOME shortcut format (e.g., "<Primary><Alt>r")
+        shortcut = self._gnome_shortcut(shortcut)
+        command = self.build_cli_command("--random")
         try:
             if IS_FLATPAK:
                 ok, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}binding", f"'{shortcut}'"])
                 ok2, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}name", f"'Cursor Shuffle Random'"])
-                ok3, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}command", f"'cursor-shuffle --random'"])
+                ok3, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}command", f"'{command}'"])
                 if ok and ok2 and ok3:
                     # Add to the list
                     ok4, out = self.run(["dconf", "read", f"{self.GNOME_CUSTOM_BASE}"])
@@ -323,7 +336,7 @@ class LinuxBackend:
             else:
                 ok, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "binding", shortcut])
                 ok2, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "name", "Cursor Shuffle Random"])
-                ok3, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "command", "cursor-shuffle --random"])
+                ok3, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "command", command])
                 if ok and ok2 and ok3:
                     # Add to the list
                     ok4, out = self.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])

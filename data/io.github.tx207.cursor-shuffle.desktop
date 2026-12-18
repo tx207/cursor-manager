@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Cursor Shuffle
-Comment=Shuffle Xcursor themes on GNOME — import Windows cursors natively
-Exec=cursor-shuffle %U
+Comment=Shuffle cursor themes on Linux and Windows
+Exec=cursor-shuffle
 Icon=io.github.tx207.cursor-shuffle
 Terminal=false
 Categories=Settings;DesktopSettings;

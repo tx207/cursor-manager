@@ -1,0 +1,210 @@
+"""Core regression tests that do not require a Qt runtime."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import struct
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from xml.etree import ElementTree
+
+from cursor_shuffle import APP_VERSION
+from cursor_shuffle.archive_safe import export_theme_zip, extract_themes_safely
+from cursor_shuffle.distro_info import distro_setup_key
+from cursor_shuffle.randomizer import (
+    CANONICAL_ROLES,
+    canonical_role_assignments,
+    default_settings,
+    get_shuffle_pool,
+    load_settings_file,
+    next_schedule_time,
+    parse_schedule_times,
+    plan_shuffle,
+    save_settings_file,
+    seconds_until_next_schedule,
+)
+from cursor_shuffle.windows_cursor import parse_install_inf
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_parser_and_next_day_rollover(self) -> None:
+        self.assertEqual(parse_schedule_times("08:00, 18:30,25:99,foo,7:05"), [(7, 5), (8, 0), (18, 30)])
+        now = datetime(2026, 1, 1, 23, 50).timestamp()
+        self.assertEqual(next_schedule_time(now, "08:00,23:45"), (8, 0))
+        seconds = seconds_until_next_schedule(now, "08:00,23:45")
+        self.assertIsNotNone(seconds)
+        candidate = datetime.fromtimestamp(now + seconds)  # type: ignore[operator]
+        self.assertEqual((candidate.day, candidate.hour, candidate.minute), (2, 8, 0))
+        self.assertIsNone(next_schedule_time(now, "not-a-time"))
+
+    def test_schedule_accepts_settings_mapping(self) -> None:
+        now = datetime(2026, 1, 1, 7, 0).timestamp()
+        self.assertEqual(next_schedule_time(now, {"schedule_times": "08:00"}), (8, 0))
+
+
+class SettingsAndShuffleTests(unittest.TestCase):
+    def test_load_clamps_and_sanitizes_new_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({
+                "startup_delay_seconds": 999,
+                "per_role_random_percent": 3,
+                "auto_cooldown_seconds": -5,
+                "idle_minutes": 0,
+                "clicks_per_shuffle": 500,
+                "pinned_roles": {"pointer": "Pack", "bad": "X"},
+                "active_role_assignments": {"wait": "Pack", "bad": "X"},
+                "role_bags": {"pointer": ["Pack", 3], "bad": ["X"]},
+            }), encoding="utf-8")
+            settings = load_settings_file(path)
+            self.assertEqual(settings["startup_delay_seconds"], 60)
+            self.assertEqual(settings["per_role_random_percent"], 10)
+            self.assertEqual(settings["auto_cooldown_seconds"], 0)
+            self.assertEqual(settings["idle_minutes"], 1)
+            self.assertEqual(settings["clicks_per_shuffle"], 100)
+            self.assertEqual(settings["pinned_roles"], {"pointer": "Pack"})
+            self.assertEqual(settings["active_role_assignments"], {"wait": "Pack"})
+            self.assertEqual(settings["role_bags"], {"pointer": ["Pack"]})
+            self.assertEqual(canonical_role_assignments(None), {})
+
+    def test_atomic_save_leaves_no_temporary_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings_file({"size": 32}, path)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["size"], 32)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_empty_initialized_pool_does_not_refill(self) -> None:
+        themes = [{"id": "A", "user": True}]
+        settings = default_settings()
+        settings.update(random_included=[], random_included_initialized=True)
+        self.assertEqual(get_shuffle_pool(themes, settings), [])
+        plan = plan_shuffle(themes, settings, trigger="timer")
+        self.assertEqual(plan["reason"], "empty_pool")
+
+    def test_manual_click_count_and_automatic_cooldown_are_distinct(self) -> None:
+        themes = [{"id": "A", "user": True}, {"id": "B", "user": True}]
+        settings = default_settings()
+        settings.update(
+            random_pool_mode="all", shuffle_triggers=["timer", "clicks"],
+            clicks_per_shuffle=2, last_random_at=1000.0,
+        )
+        counted = plan_shuffle(themes, settings, trigger="manual", now=1001.0)
+        self.assertEqual(counted["reason"], "counted")
+        automatic = plan_shuffle(themes, settings, trigger="timer", now=1001.0)
+        self.assertEqual(automatic["reason"], "cooldown")
+        forced = plan_shuffle(themes, settings, trigger="force", now=1001.0)
+        self.assertTrue(forced["triggered"])
+
+    def test_per_role_low_percent_still_has_base_choice(self) -> None:
+        themes = [{"id": letter, "user": True} for letter in "ABCD"]
+        settings = default_settings()
+        settings.update(
+            random_pool_mode="all", shuffle_triggers=["per_role"],
+            per_role_random_percent=10,
+        )
+        plan = plan_shuffle(themes, settings, trigger="timer", now=2000.0)
+        self.assertTrue(plan["triggered"])
+        self.assertIsNotNone(plan["choice"])
+        self.assertEqual(set(plan["role_assignments"]), set(CANONICAL_ROLES))
+
+
+class InfTests(unittest.TestCase):
+    def test_simple_inf_uses_canonical_roles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "install.inf"
+            path.write_text(
+                "[Default]\nName=Test Scheme\n[Strings]\nArrow=arrow.cur\nWait=wait.ani\nHand=hand.cur\n",
+                encoding="utf-8",
+            )
+            name, roles = parse_install_inf(path)
+            self.assertEqual(name, "Test Scheme")
+            self.assertEqual(roles, {"default": "arrow.cur", "wait": "wait.ani", "pointer": "hand.cur"})
+
+    def test_utf16_registry_inf_with_strings_at_bottom(self) -> None:
+        content = (
+            '[Scheme]\n'
+            'HKLM,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes","(Default)",0,"%S_NAME%"\n'
+            'HKLM,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes","Arrow",0,"%S_ARROW%"\n'
+            '[Strings]\nS_NAME="Bottom Theme"\nS_ARROW="Arrow.cur"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "install.inf"
+            path.write_bytes(content.encode("utf-16"))
+            name, roles = parse_install_inf(path)
+            self.assertEqual(name, "Bottom Theme")
+            self.assertEqual(roles, {"default": "Arrow.cur"})
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_zip_traversal_is_rejected_before_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "evil.zip"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("../escape", b"x")
+            with self.assertRaises(ValueError):
+                extract_themes_safely(archive, root / "stage")
+            self.assertFalse((root / "escape").exists())
+
+    def test_tar_absolute_link_is_rejected_without_data_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "evil.tar"
+            with tarfile.open(archive, "w") as output:
+                link = tarfile.TarInfo("Demo/cursors/link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/etc/passwd"
+                output.addfile(link)
+            with patch("cursor_shuffle.archive_safe.tarfile.data_filter", None, create=True):
+                with self.assertRaises(ValueError):
+                    extract_themes_safely(archive, root / "stage")
+
+    def test_export_rejects_external_link_without_partial_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            theme = root / "Demo"
+            (theme / "cursors").mkdir(parents=True)
+            (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n", encoding="utf-8")
+            secret = root / "secret"
+            secret.write_text("private", encoding="utf-8")
+            os.symlink(secret, theme / "cursors" / "default")
+            output = root / "export.zip"
+            with self.assertRaises(ValueError):
+                export_theme_zip(theme, output)
+            self.assertFalse(output.exists())
+
+
+class MetadataTests(unittest.TestCase):
+    def test_version_is_synchronized(self) -> None:
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(APP_VERSION, match.group(1))
+        metainfo = ElementTree.parse(ROOT / "data" / "io.github.tx207.cursor-shuffle.metainfo.xml")
+        release = metainfo.find("./releases/release")
+        self.assertIsNotNone(release)
+        self.assertEqual(release.attrib["version"], APP_VERSION)  # type: ignore[union-attr]
+        flatpak = (ROOT / "flatpak" / "io.github.tx207.cursor-shuffle.yml").read_text(encoding="utf-8")
+        self.assertIn(f"tag: v{APP_VERSION}", flatpak)
+
+    def test_distro_setup_key_uses_other_for_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / "os-release"
+            release.write_text("ID=void\nNAME=Void\n", encoding="utf-8")
+            with patch("cursor_shuffle.distro_info._OS_RELEASE_PATHS", (release,)):
+                self.assertEqual(distro_setup_key(), "other")
+
+
+if __name__ == "__main__":
+    unittest.main()

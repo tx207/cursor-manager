@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to build (e.g., 1.0.1)'
-        required: false
+        description: 'Numeric version to build (for example 1.1.0)'
+        required: true
+        default: '1.1.0'
         type: string
 
 permissions:
@@ -20,7 +21,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        arch: [x64]  # Add 'arm64' when PyInstaller supports it fully
+        arch: [x64]
     env:
       PYTHON_VERSION: '3.12'
       ARCH: ${{ matrix.arch }}
@@ -28,103 +29,71 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Needed for version detection
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
+          cache: pip
           architecture: ${{ matrix.arch }}
 
-      - name: Install system dependencies
-        run: |
-          # Install NSIS for installer creation
-          choco install nsis --no-progress
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
         shell: pwsh
 
       - name: Create virtual environment and install dependencies
+        shell: pwsh
         run: |
           python -m venv .venv
           .venv\Scripts\python.exe -m pip install --upgrade pip
-          .venv\Scripts\pip.exe install -r requirements.txt
-          .venv\Scripts\pip.exe install pyinstaller pywin32 pillow
+          .venv\Scripts\pip.exe install -r requirements.txt pyinstaller pillow
+
+      - name: Select and inject package version
         shell: pwsh
-
-      - name: Generate .ico from .svg
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          @'
-          import io
-          from pathlib import Path
-          from PIL import Image
-          from PySide6.QtCore import QBuffer, QIODevice, Qt
-          from PySide6.QtGui import QGuiApplication, QImage, QPainter
-          from PySide6.QtSvg import QSvgRenderer
-
-          svg_path = Path("data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.svg")
-          ico_path = Path("data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.ico")
-          app = QGuiApplication.instance() or QGuiApplication([])
-          renderer = QSvgRenderer(str(svg_path))
-          img = QImage(256, 256, QImage.Format.Format_ARGB32)
-          img.fill(Qt.GlobalColor.transparent)
-          painter = QPainter(img)
-          renderer.render(painter)
-          painter.end()
-          buf = QBuffer()
-          buf.open(QIODevice.OpenModeFlag.WriteOnly)
-          img.save(buf, "PNG")
-          pil_img = Image.open(io.BytesIO(bytes(buf.data())))
-          pil_img.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-          print(f"Created {ico_path}")
-          '@ | .venv\Scripts\python.exe -
-        shell: pwsh
-
-      - name: Inject release tag version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
+          $version = $env:REQUESTED_VERSION.TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Error "Invalid numeric version: $version"
+            exit 1
+          }
+          echo "BUILD_VERSION=$version" >> $env:GITHUB_ENV
+          $env:BUILD_VERSION = $version
           @'
           from pathlib import Path
           import os
-          p = Path("cursor_shuffle/__init__.py")
-          tag = os.environ["GITHUB_REF_NAME"]
-          p.write_text(p.read_text(encoding="utf-8").replace('_RELEASE_VERSION = ""', f'_RELEASE_VERSION = "{tag}"'), encoding="utf-8")
+          version = os.environ["BUILD_VERSION"]
+          path = Path("cursor_shuffle/__init__.py")
+          old = '_RELEASE_VERSION = ""'
+          text = path.read_text(encoding="utf-8")
+          if old not in text:
+              raise SystemExit("Release version marker not found")
+          path.write_text(text.replace(old, f'_RELEASE_VERSION = "{version}"'), encoding="utf-8")
           '@ | .venv\Scripts\python.exe -
-        shell: pwsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build with PyInstaller
-        run: |
-          .venv\Scripts\python.exe -m PyInstaller `
-            --noconfirm `
-            --clean `
-            cursor-shuffle-win.spec
+      - name: Build portable ZIP and NSIS installer
         shell: pwsh
+        run: .\build-windows.ps1 -Version $env:BUILD_VERSION -Arch ${{ matrix.arch }}
 
       - name: Verify build output
+        shell: pwsh
         run: |
           $exe = "dist\cursor-shuffle\cursor-shuffle.exe"
-          if (Test-Path $exe) {
-            $version = & $exe --version
-            Write-Host "Built executable version: $version"
-            $size = (Get-Item $exe).Length / 1MB
-            Write-Host "Executable size: $([math]::Round($size, 1)) MB"
-          } else {
-            Write-Error "Executable not found at $exe"
-            exit 1
-          }
-        shell: pwsh
-
-      - name: Create portable ZIP and NSIS installer
-        run: |
-          .\build-windows.ps1 -Version ${{ github.ref_name }} -Arch ${{ matrix.arch }} -SkipPyInstaller
-        shell: pwsh
-        env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          if (-not (Test-Path $exe)) { Write-Error "Executable not found"; exit 1 }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { Write-Error "Executable --version smoke test failed"; exit $LASTEXITCODE }
+          $installer = "dist\Cursor_Shuffle_Setup_${env:BUILD_VERSION}_${env:ARCH}.exe"
+          $portable = "dist\Cursor_Shuffle_Portable_${env:BUILD_VERSION}_${env:ARCH}.zip"
+          if (-not (Test-Path $installer)) { Write-Error "Installer not found: $installer"; exit 1 }
+          if (-not (Test-Path $portable)) { Write-Error "Portable ZIP not found: $portable"; exit 1 }
+          Write-Host "Verified installer and portable ZIP for $env:BUILD_VERSION"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Cursor_Shuffle_Windows_${{ matrix.arch }}
+          name: Cursor_Shuffle_Windows_${{ matrix.arch }}_${{ env.BUILD_VERSION }}
           path: |
             dist/Cursor_Shuffle_Setup_*.exe
             dist/Cursor_Shuffle_Portable_*.zip

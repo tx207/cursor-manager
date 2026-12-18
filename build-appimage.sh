@@ -15,7 +15,7 @@ cd "$ROOT"
 
 APP_ID="io.github.tx207.cursor-shuffle"
 APP_NAME="Cursor_Shuffle"
-VERSION="$(".venv/bin/python" -c 'from cursor_shuffle import APP_VERSION; print(APP_VERSION)' 2>/dev/null || printf '1.0.1')"
+VERSION="$(".venv/bin/python" -c 'from cursor_shuffle import APP_VERSION; print(APP_VERSION)' 2>/dev/null || printf '1.1.0')"
 ARCH="$(uname -m)"
 case "$ARCH" in
     amd64) ARCH="x86_64" ;;
@@ -137,8 +137,8 @@ if [ -n "$APPIMAGE_PATH" ] && [ -f "$APPIMAGE_PATH" ] && [ -x "$APPIMAGE_PATH" ]
 [Desktop Entry]
 Type=Application
 Name=Cursor Shuffle
-Comment=Shuffle Xcursor themes on GNOME — import Windows cursors natively
-Exec="$ESCAPED_APPIMAGE" %U
+Comment=Shuffle cursor themes on Linux and Windows
+Exec="$ESCAPED_APPIMAGE"
 Icon=$ICON_FILE
 Terminal=false
 Categories=Settings;DesktopSettings;

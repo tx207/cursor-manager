@@ -61,7 +61,7 @@ a = Analysis(
         'PySide6.QtXml',
         'PySide6.QtTest',
         # Windows-specific modules (excluded on Linux build)
-        'cursor_shuffle.platform_backend_win',
+        'cursor_shuffle.windows.platform_backend',
         'winreg',
         'ctypes.wintypes',
     ],

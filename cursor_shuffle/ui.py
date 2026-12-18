@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -54,6 +57,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QProgressDialog,
@@ -80,8 +84,11 @@ from . import APP_ID, APP_NAME, APP_VERSION
 from .platform_factory import get_backend
 from .randomizer import (
     CANONICAL_ROLES,
+    next_schedule_time,
+    parse_schedule_times,
     TRIGGER_IDS,
     AUTO_TRIGGER_IDS,
+    LEGACY_MODE_TO_TRIGGERS,
     default_settings,
     detect_conflicts,
     get_auto_cooldown,
@@ -98,12 +105,16 @@ from .randomizer import (
 )
 from .xcursor import (
     extract_preview_frames,
+    get_user_theme_dirs,
     load_theme_info,
     resolve_theme_inheritance_chain,
     scan_themes,
 )
 from .windows_cursor import (
+    WIN2XCUR_SETUP_COMMANDS,
+    WindowsImportCancelled,
     WindowsImportResult,
+    Win2xcurNotFoundError,
     build_windows_theme,
     find_win2xcur,
     map_windows_filename,
@@ -111,6 +122,9 @@ from .windows_cursor import (
     win2xcur_search_paths,
 )
 from .backup import create_backup_zip, restore_from_backup
+from .archive_safe import extract_themes_safely
+from .cursor_customization import apply_cursor_mapping, generate_mixed_cursor_theme
+from .distro_info import distro_label, distro_setup_key
 from .i18n import Translator, get_translator, set_translator, tr
 
 
@@ -299,7 +313,7 @@ class ThemeListModel(QAbstractListModel):
             return theme["name"]
         elif role == Qt.ItemDataRole.ToolTipRole:
             return f"{theme['id']}\n{theme.get('comment', '')}"
-        elif role == self.CheckedRole:
+        elif role in (self.CheckedRole, Qt.ItemDataRole.CheckStateRole):
             return Qt.CheckState.Checked if theme["id"] in self._checked else Qt.CheckState.Unchecked
         elif role == self.ThemeIdRole:
             return theme["id"]
@@ -308,13 +322,13 @@ class ThemeListModel(QAbstractListModel):
         return None
 
     def setData(self, index: QModelIndex, value: Any, role: int = Qt.ItemDataRole.EditRole) -> bool:
-        if not index.isValid() or role != self.CheckedRole:
+        if not index.isValid() or role not in (self.CheckedRole, Qt.ItemDataRole.CheckStateRole):
             return False
         themes = self._filtered_themes()
         if index.row() >= len(themes):
             return False
         theme_id = themes[index.row()]["id"]
-        if value == Qt.CheckState.Checked:
+        if value in (Qt.CheckState.Checked, Qt.CheckState.Checked.value, 2):
             self._checked.add(theme_id)
         else:
             self._checked.discard(theme_id)
@@ -339,22 +353,32 @@ class ThemeListModel(QAbstractListModel):
 # ---------------------------------------------------------------------------
 
 class CursorPreviewTile(QFrame):
-    """Single cursor preview tile with hover-to-try."""
+    """A single cursor tile; decoding can be deferred to a worker thread."""
 
-    clicked = Signal(str)  # role
+    clicked = Signal(str)
 
-    def __init__(self, role: str, theme_dir: Path, size: int = 32, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        role: str,
+        theme_dir: Path,
+        size: int = 32,
+        parent: QWidget | None = None,
+        *,
+        preferred_size: int | None = None,
+        defer_load: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.role = role
-        self.theme_dir = theme_dir
-        self.preview_size = size
+        self.theme_dir = Path(theme_dir)
+        self.preview_size = preferred_size if preferred_size is not None else size
         self._pixmap: QPixmap | None = None
+        self._display_pixmap: QPixmap | None = None
         self._hotspot = QPoint(0, 0)
+        self._display_hotspot = QPoint(0, 0)
         self._frames: list = []
         self._frame_index = 0
         self._animation_timer = QTimer(self)
         self._animation_timer.timeout.connect(self._next_frame)
-
         self.setFixedSize(120, 120)
         self.setFrameShape(QFrame.Shape.Box)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -363,52 +387,69 @@ class CursorPreviewTile(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
-
         self._image_label = QLabel()
         self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image_label.setFixedSize(64, 64)
         layout.addWidget(self._image_label, alignment=Qt.AlignmentFlag.AlignHCenter)
-
         self._role_label = QLabel(role)
         self._role_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._role_label.setWordWrap(True)
         self._role_label.setStyleSheet("font-size: 11px; color: #666;")
         layout.addWidget(self._role_label)
-
-        self._load_preview()
+        if not defer_load:
+            self._load_preview()
 
     def _load_preview(self) -> None:
-        frames = extract_preview_frames(self.theme_dir, self.role, self.preview_size)
-        if frames:
-            self._frames = frames
+        self.set_frames(extract_preview_frames(self.theme_dir, self.role, self.preview_size))
+
+    def set_frames(self, frames: list) -> None:
+        """Populate a tile on the GUI thread from decoded QImage frames."""
+        self._animation_timer.stop()
+        self._frames = list(frames)
+        self._pixmap = None
+        self._display_pixmap = None
+        if self._frames:
             self._update_frame(0)
-            if len(frames) > 1:
-                self._animation_timer.start(frames[0][3] or 100)
+            if len(self._frames) > 1:
+                self._animation_timer.start(max(1, self._frames[0][3] or 100))
+        else:
+            self._image_label.clear()
+            self.setToolTip(f"{self.role}\n{tr('preview_no_frame')}")
 
     def _update_frame(self, index: int) -> None:
         if not self._frames:
             return
-        index = min(index, len(self._frames) - 1)
-        png_data, xhot, yhot, delay = self._frames[index]
+        index = max(0, min(index, len(self._frames) - 1))
+        image, xhot, yhot, delay = self._frames[index]
+        if not isinstance(image, QImage):
+            image = QImage.fromData(image)
+        if image.isNull():
+            return
         self._hotspot = QPoint(xhot, yhot)
-        img = QImage.fromData(png_data)
-        if not img.isNull():
-            self._pixmap = QPixmap.fromImage(img)
-            scaled = self._pixmap.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self._image_label.setPixmap(scaled)
+        self._pixmap = QPixmap.fromImage(image)
+        self._display_pixmap = self._pixmap.scaled(
+            64, 64, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        sx = self._display_pixmap.width() / max(1, self._pixmap.width())
+        sy = self._display_pixmap.height() / max(1, self._pixmap.height())
+        self._display_hotspot = QPoint(round(xhot * sx), round(yhot * sy))
+        self._image_label.setPixmap(self._display_pixmap)
+        self.setToolTip(
+            f"{self.role}\n{image.width()}x{image.height()} · "
+            f"hotspot {xhot},{yhot}" + (f" · {delay} ms" if delay else "")
+        )
         self._frame_index = index
         if len(self._frames) > 1:
-            self._animation_timer.setInterval(self._frames[index][3] or 100)
+            self._animation_timer.setInterval(max(1, delay or 100))
 
     def _next_frame(self) -> None:
         if len(self._frames) > 1:
             self._update_frame((self._frame_index + 1) % len(self._frames))
 
     def enterEvent(self, event: QEvent) -> None:
-        """On hover, apply this cursor to the tile."""
-        if self._pixmap and not self._pixmap.isNull():
-            cursor = QCursor(self._pixmap, self._hotspot.x(), self._hotspot.y())
-            self.setCursor(cursor)
+        if self._display_pixmap is not None and not self._display_pixmap.isNull():
+            self.setCursor(QCursor(self._display_pixmap, self._display_hotspot.x(), self._display_hotspot.y()))
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
@@ -421,6 +462,295 @@ class CursorPreviewTile(QFrame):
         super().mousePressEvent(event)
 
 
+class CheckerboardCanvas(QWidget):
+    """Cursor canvas that scales image and hotspot by the same factor."""
+
+    def __init__(self, size: int = 64, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(size, size)
+        self._source_pixmap = QPixmap()
+        self._source_hotspot = QPoint(0, 0)
+        self._scaled_cache: tuple[QPixmap, QPoint] | None = None
+        self.setMouseTracking(True)
+
+    def set_cursor_frame(self, pixmap: QPixmap, xhot: int, yhot: int) -> None:
+        self._source_pixmap = QPixmap(pixmap)
+        self._source_hotspot = QPoint(xhot, yhot)
+        self._scaled_cache = None
+        self.update()
+
+    def _scaled_for_display(self) -> tuple[QPixmap, QPoint]:
+        if self._scaled_cache is not None:
+            return self._scaled_cache
+        if self._source_pixmap.isNull():
+            return QPixmap(), QPoint(0, 0)
+        available_w = max(1, self.width() - 10)
+        available_h = max(1, self.height() - 10)
+        factor = min(
+            1.0,
+            available_w / max(1, self._source_pixmap.width()),
+            available_h / max(1, self._source_pixmap.height()),
+        )
+        scaled = self._source_pixmap.scaled(
+            max(1, round(self._source_pixmap.width() * factor)),
+            max(1, round(self._source_pixmap.height() * factor)),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        sx = scaled.width() / max(1, self._source_pixmap.width())
+        sy = scaled.height() / max(1, self._source_pixmap.height())
+        hotspot = QPoint(round(self._source_hotspot.x() * sx), round(self._source_hotspot.y() * sy))
+        self._scaled_cache = (scaled, hotspot)
+        return self._scaled_cache
+
+    def paintEvent(self, event: Any) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#f5f5f5"))
+        tile = 10
+        for y in range(0, self.height(), tile):
+            for x in range(0, self.width(), tile):
+                if (x // tile + y // tile) % 2:
+                    painter.fillRect(x, y, tile, tile, QColor("#dddddd"))
+        pixmap, _hotspot = self._scaled_for_display()
+        if not pixmap.isNull():
+            painter.drawPixmap((self.width() - pixmap.width()) // 2, (self.height() - pixmap.height()) // 2, pixmap)
+
+    def resizeEvent(self, event: Any) -> None:
+        self._scaled_cache = None
+        super().resizeEvent(event)
+
+    def enterEvent(self, event: QEvent) -> None:
+        pixmap, hotspot = self._scaled_for_display()
+        if not pixmap.isNull():
+            self.setAttribute(Qt.WidgetAttribute.WA_SetCursor, True)
+            self.setCursor(QCursor(pixmap, hotspot.x(), hotspot.y()))
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self.unsetCursor()
+        self.setAttribute(Qt.WidgetAttribute.WA_SetCursor, False)
+        super().leaveEvent(event)
+
+
+class _PreviewWorker(QThread):
+    completed = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(self, generation: int, theme: Path, roles: list[str], size: int, parent: QObject) -> None:
+        super().__init__(parent)
+        self.generation = generation
+        self.theme = theme
+        self.roles = roles
+        self.size = size
+
+    def run(self) -> None:
+        try:
+            decoded = []
+            for role in self.roles:
+                if self.isInterruptionRequested():
+                    return
+                decoded.append((role, extract_preview_frames(self.theme, role, self.size)))
+            if not self.isInterruptionRequested():
+                self.completed.emit(self.generation, decoded)
+        except Exception as exc:
+            self.failed.emit(self.generation, str(exc))
+
+
+class CursorPreviewWidget(QWidget):
+    """Scrollable all-file preview with asynchronous, stale-safe decoding."""
+
+    tile_clicked = Signal(str)
+
+    def __init__(
+        self,
+        i18n: Translator | None = None,
+        inherit_enabled: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.i18n = i18n
+        self.inherit_enabled = inherit_enabled
+        self._tiles: list[tuple[str, CursorPreviewTile]] = []
+        self._workers: dict[int, _PreviewWorker] = {}
+        self._generation = 0
+        outer = QVBoxLayout(self)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._grid_widget = QWidget()
+        self._grid = QGridLayout(self._grid_widget)
+        self._scroll.setWidget(self._grid_widget)
+        outer.addWidget(self._scroll)
+
+    def _clear(self) -> None:
+        self._generation += 1
+        for worker in self._workers.values():
+            worker.requestInterruption()
+        self._workers.clear()
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._tiles.clear()
+
+    def load_theme(self, theme_dir: Path, preferred_size: int = 24, async_decode: bool = True) -> None:
+        self._clear()
+        generation = self._generation
+        theme_dir = Path(theme_dir)
+        cursors_dir = theme_dir / "cursors"
+        roles = sorted(
+            {path.name for path in cursors_dir.iterdir() if path.is_file() or path.is_symlink()},
+            key=str.lower,
+        ) if cursors_dir.is_dir() else []
+        if self.inherit_enabled:
+            roles = sorted(set(roles) | set(CANONICAL_ROLES), key=str.lower)
+        if not roles:
+            roles = ["default"]
+        for index, role in enumerate(roles):
+            tile = CursorPreviewTile(
+                role, theme_dir, preferred_size=preferred_size, defer_load=True
+            )
+            tile.clicked.connect(self.tile_clicked)
+            self._tiles.append((role, tile))
+            self._grid.addWidget(tile, index // 5, index % 5)
+
+        if not async_decode:
+            for role, tile in self._tiles:
+                tile.set_frames(extract_preview_frames(theme_dir, role, preferred_size))
+            return
+        worker = _PreviewWorker(generation, theme_dir, roles, preferred_size, self)
+        self._workers[generation] = worker
+        worker.completed.connect(self._on_decoded)
+        worker.failed.connect(self._on_decode_failed)
+        worker.finished.connect(lambda g=generation: self._workers.pop(g, None))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_decoded(self, generation: int, decoded: object) -> None:
+        if generation != self._generation:
+            return
+        by_role = {tile.role: tile for _role, tile in self._tiles}
+        for role, frames in decoded:  # type: ignore[union-attr]
+            tile = by_role.get(role)
+            if tile is not None:
+                tile.set_frames(frames)
+
+    def _on_decode_failed(self, generation: int, message: str) -> None:
+        if generation == self._generation:
+            self.setToolTip(message)
+
+    def closeEvent(self, event: QEvent) -> None:
+        workers = list(self._workers.values())
+        self._workers.clear()
+        for worker in workers:
+            worker.requestInterruption()
+        for worker in workers:
+            if worker.isRunning():
+                worker.wait(2000)
+        super().closeEvent(event)
+
+
+class Win2xcurSetupDialog(QDialog):
+    """Distro-specific win2xcur instructions with copy/recheck/browse."""
+
+    def __init__(self, parent: QWidget | None = None, i18n: Translator | None = None) -> None:
+        super().__init__(parent)
+        self.i18n = i18n
+        self.win2xcur_path: Path | None = None
+        self._error_lbl: QLabel | None = None
+        self.setWindowTitle(tr("win2xcur_setup_title"))
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(tr("win2xcur_setup_intro")))
+        self.distro_combo = QComboBox()
+        for key in ("ubuntu", "debian", "fedora", "arch", "opensuse", "alpine", "other"):
+            self.distro_combo.addItem(key, key)
+        detected = distro_setup_key()
+        index = self.distro_combo.findData(detected if detected in WIN2XCUR_SETUP_COMMANDS else "other")
+        self.distro_combo.setCurrentIndex(max(0, index))
+        self.distro_combo.currentIndexChanged.connect(self._update_commands)
+        layout.addWidget(self.distro_combo)
+        self.step1_edit = QTextEdit()
+        self.step1_edit.setReadOnly(True)
+        self.step2_edit = QTextEdit()
+        self.step2_edit.setReadOnly(True)
+        layout.addWidget(QLabel(tr("system_packages")))
+        layout.addWidget(self.step1_edit)
+        self._copy1 = QPushButton(tr("copy_step", number=1))
+        self._copy1.clicked.connect(lambda: self._copy(self.step1_edit))
+        layout.addWidget(self._copy1)
+        layout.addWidget(QLabel(tr("converter_step")))
+        layout.addWidget(self.step2_edit)
+        self._copy2 = QPushButton(tr("copy_step", number=2))
+        self._copy2.clicked.connect(lambda: self._copy(self.step2_edit))
+        layout.addWidget(self._copy2)
+        self._browse_btn = QPushButton(tr("browse_win2xcur"))
+        self._browse_btn.clicked.connect(self._browse)
+        layout.addWidget(self._browse_btn)
+        self._recheck_btn = QPushButton(tr("recheck_install"))
+        self._recheck_btn.clicked.connect(self.recheck)
+        layout.addWidget(self._recheck_btn)
+        buttons = QHBoxLayout()
+        self.continue_btn = QPushButton(tr("continue"))
+        self.continue_btn.setEnabled(False)
+        self.continue_btn.clicked.connect(self.accept)
+        cancel = QPushButton(tr("cancel"))
+        cancel.clicked.connect(self.reject)
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(self.continue_btn)
+        layout.addLayout(buttons)
+        self._update_commands()
+        self.recheck()
+
+    def _update_commands(self, *_args: object) -> None:
+        key = self.distro_combo.currentData() or "other"
+        commands = WIN2XCUR_SETUP_COMMANDS.get(key, WIN2XCUR_SETUP_COMMANDS["other"])
+        self.step1_edit.setPlainText(commands[0])
+        self.step2_edit.setPlainText(commands[1])
+
+    def _copy(self, edit: QTextEdit) -> None:
+        QApplication.clipboard().setText(edit.toPlainText())
+
+    def _set_error(self, message: str | None) -> None:
+        if message is None:
+            if self._error_lbl is not None:
+                self._error_lbl.hide()
+                self._error_lbl.deleteLater()
+                self._error_lbl = None
+            return
+        if self._error_lbl is None:
+            self._error_lbl = QLabel()
+            self._error_lbl.setWordWrap(True)
+            self._error_lbl.setStyleSheet("color: #b91c1c;")
+            self.layout().insertWidget(1, self._error_lbl)
+        self._error_lbl.setText(message)
+        self._error_lbl.show()
+
+    def recheck(self) -> bool:
+        path = find_win2xcur()
+        self.win2xcur_path = path
+        self.continue_btn.setEnabled(path is not None)
+        if path is None:
+            searched = ["$PATH", *(str(item) for item in win2xcur_search_paths())]
+            self._set_error(tr("win2xcur_not_found") + "\n" + "\n".join(searched))
+            return False
+        self._set_error(None)
+        return True
+
+    def _browse(self) -> None:
+        filename, _selected = QFileDialog.getOpenFileName(self, "Select win2xcur")
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.is_file():
+            self.win2xcur_path = None
+            self.continue_btn.setEnabled(False)
+            self._set_error(tr("selected_not_file"))
+            return
+        self.win2xcur_path = path
+        self.continue_btn.setEnabled(True)
+        self._set_error(None)
+
+
 BLZ_DOWNLOAD_LINKS: tuple[tuple[str, str], ...] = (
     ("blz_link_x", "https://x.com/BLZ_pixel"),
     ("blz_link_pixiv", "https://www.pixiv.net/users/5180178"),
@@ -429,6 +759,7 @@ BLZ_DOWNLOAD_LINKS: tuple[tuple[str, str], ...] = (
     ("blz_link_vsthemes", "https://vsthemes.org/en/cursors/anime/72070-vivian-zzz.html"),
 )
 BLZ_OFFICIAL_LINK_KEYS = frozenset({"blz_link_x", "blz_link_pixiv"})
+BLZ_HIGHLIGHT_LINK_KEYS = frozenset({"blz_link_kofi", "blz_link_kofi_shop"})
 
 
 class BlzGuideDialog(QDialog):
@@ -454,10 +785,15 @@ class BlzGuideDialog(QDialog):
             layout.addWidget(label)
 
         def add_link(name_key: str, url: str, highlight: bool = False) -> None:
-            row = QHBoxLayout()
+            container = QFrame()
+            row = QHBoxLayout(container)
+            row.setContentsMargins(10 if highlight else 4, 10 if highlight else 4, 10 if highlight else 4, 10 if highlight else 4)
             text_column = QVBoxLayout()
-            name_label = QLabel(self._tr(name_key))
-            name_label.setStyleSheet("font-weight: 600;")
+            name_label = QLabel(("★ " if highlight else "") + self._tr(name_key))
+            name_label.setStyleSheet(
+                "font-weight: 800; font-size: 15px; color: #9f1239;"
+                if highlight else "font-weight: 600;"
+            )
             description_label = QLabel(self._tr(f"{name_key}_desc"))
             description_label.setObjectName("mutedText")
             description_label.setWordWrap(True)
@@ -466,18 +802,26 @@ class BlzGuideDialog(QDialog):
             row.addLayout(text_column, 1)
 
             open_button = QPushButton(self._tr("blz_guide_open"))
+            open_button.setCursor(Qt.CursorShape.PointingHandCursor)
             if highlight:
-                open_button.setStyleSheet(
-                    "padding: 5px 12px; font-size: 12px; font-weight: 700; "
-                    "background: #e11d48; color: #ffffff; border-radius: 6px;"
+                container.setObjectName("kofiHighlight")
+                container.setStyleSheet(
+                    "QFrame#kofiHighlight { background: #fff1f2; border: 2px solid #e11d48; "
+                    "border-radius: 10px; }"
                 )
+                open_button.setStyleSheet(
+                    "padding: 8px 16px; font-size: 13px; font-weight: 800; "
+                    "background: #e11d48; color: #ffffff; border: 1px solid #9f1239; "
+                    "border-radius: 7px;"
+                )
+                open_button.setToolTip(tr("kofi_support"))
             else:
                 open_button.setStyleSheet("padding: 5px 12px; font-size: 12px;")
             open_button.clicked.connect(
                 lambda _checked=False, target=url: QDesktopServices.openUrl(QUrl(target))
             )
             row.addWidget(open_button)
-            layout.addLayout(row)
+            layout.addWidget(container)
 
         add_section("blz_section_official")
         for name_key, url in BLZ_DOWNLOAD_LINKS:
@@ -487,7 +831,7 @@ class BlzGuideDialog(QDialog):
         add_section("blz_section_third_party")
         for name_key, url in BLZ_DOWNLOAD_LINKS:
             if name_key not in BLZ_OFFICIAL_LINK_KEYS:
-                add_link(name_key, url, highlight=(name_key == "blz_link_kofi_shop"))
+                add_link(name_key, url, highlight=(name_key in BLZ_HIGHLIGHT_LINK_KEYS))
 
         howto = QLabel(self._tr("blz_howto"))
         howto.setWordWrap(True)
@@ -522,10 +866,14 @@ class MainWindow(QMainWindow):
 
         self._themes: list[dict] = []
         self._model = ThemeListModel(self)
+        self._model.dataChanged.connect(self._on_pool_model_changed)
         self._toast_manager = ToastManager(self)
         self._ipc_server: QLocalServer | None = None
         self._shuffle_timer: QTimer | None = None
         self._idle_timer: QTimer | None = None
+        self._schedule_timer: QTimer | None = None
+        self._idle_triggered = False
+        self._closing = False
         self._click_counter = 0
         self._blz_guide_dialog: BlzGuideDialog | None = None
 
@@ -533,7 +881,9 @@ class MainWindow(QMainWindow):
         self._init_ui()
         self._load_themes()
         self._apply_settings_to_ui()
-        self._start_background_tasks()
+        self._start_background_tasks(include_startup=True)
+        if self._settings.get("hotkey"):
+            QTimer.singleShot(0, self._register_saved_shortcut)
         QTimer.singleShot(600, self._maybe_show_blz_guide_first_run)
 
         if start_hidden:
@@ -547,8 +897,10 @@ class MainWindow(QMainWindow):
         self._ipc_server = QLocalServer(self)
         self._ipc_server.newConnection.connect(self._handle_ipc_connection)
         if not self._ipc_server.listen(self._backend.IPC_SERVER_NAME):
-            # Server already exists - another instance is running
-            pass
+            # A previous crash can leave a stale socket.  The bootstrap already
+            # tried IPC, so retry once after removing that stale endpoint.
+            if QLocalServer.removeServer(self._backend.IPC_SERVER_NAME):
+                self._ipc_server.listen(self._backend.IPC_SERVER_NAME)
 
     def _handle_ipc_connection(self) -> None:
         socket = self._ipc_server.nextPendingConnection()
@@ -567,10 +919,13 @@ class MainWindow(QMainWindow):
             response = self._format_status()
         elif data.startswith("APPLY:"):
             theme_id = data.split(":", 1)[1]
-            self._apply_theme_by_id(theme_id)
+            response = "OK" if self._apply_theme_by_id(theme_id) else "ERROR"
         elif data.startswith("SIZE:"):
-            size = int(data.split(":", 1)[1])
-            self._set_size(size)
+            try:
+                size = int(data.split(":", 1)[1])
+                response = "OK" if self._set_size(size) else "ERROR"
+            except ValueError:
+                response = "ERROR"
         elif data == "RANDOM":
             self._shuffle_now(force=False)
         elif data == "RANDOM_FORCE":
@@ -623,6 +978,7 @@ class MainWindow(QMainWindow):
         # Tab 3: Preview
         self._preview_widget = self._create_preview_tab()
         self._tabs.addTab(self._preview_widget, tr("preview"))
+        self._init_random_menu()
 
         # System Tray
         self._init_tray()
@@ -720,15 +1076,13 @@ class MainWindow(QMainWindow):
         size_bar.addStretch()
         right_layout.addLayout(size_bar)
 
-        # Preview grid
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._preview_grid = QWidget()
-        self._preview_grid_layout = QGridLayout(self._preview_grid)
-        self._preview_grid_layout.setSpacing(8)
-        scroll.setWidget(self._preview_grid)
-        right_layout.addWidget(scroll)
+        # Shared asynchronous preview (all files, aliases and animation).
+        self._library_preview = CursorPreviewWidget(
+            self._translator,
+            inherit_enabled=bool(self._settings.get("preview_inherit_parent", True)),
+        )
+        self._library_preview.tile_clicked.connect(self._on_preview_tile_clicked)
+        right_layout.addWidget(self._library_preview)
 
         layout.addWidget(right, 1)
 
@@ -819,7 +1173,7 @@ class MainWindow(QMainWindow):
             combo.addItem(tr("not_pinned"), "")
             combo.setProperty("role", role)
             combo.currentIndexChanged.connect(lambda idx, r=role: self._on_pin_changed(r, idx))
-            pin_form.addRow(tr(f"role_{role}"), combo)
+            pin_form.addRow(tr("role_" + role.replace("-", "_")), combo)
             self._pin_combos[role] = combo
         content_layout.addWidget(pin_group)
 
@@ -895,12 +1249,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(map_group)
 
         # Preview tiles for current theme
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        self._preview_detail_grid = QWidget()
-        self._preview_detail_layout = QGridLayout(self._preview_detail_grid)
-        scroll.setWidget(self._preview_detail_grid)
-        layout.addWidget(scroll)
+        self._detail_preview = CursorPreviewWidget(
+            self._translator,
+            inherit_enabled=bool(self._settings.get("preview_inherit_parent", True)),
+        )
+        layout.addWidget(self._detail_preview)
 
         return widget
 
@@ -935,7 +1288,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(tr("create_backup"), self._create_backup)
         file_menu.addAction(tr("restore_backup"), self._restore_backup)
         file_menu.addSeparator()
-        file_menu.addAction("&Quit", self.close)
+        file_menu.addAction("&Quit", self._quit_application)
 
         # Help menu
         help_menu = menubar.addMenu("&Help")
@@ -954,7 +1307,7 @@ class MainWindow(QMainWindow):
         tray_menu.addSeparator()
         tray_menu.addAction(tr("import_blz_guide"), self._show_blz_guide)
         tray_menu.addSeparator()
-        tray_menu.addAction("&Quit", QCoreApplication.instance().quit)
+        tray_menu.addAction("&Quit", self._quit_application)
         self.tray.setContextMenu(tray_menu)
 
         tray_available, _ = self._backend.detect_tray_support()
@@ -968,10 +1321,69 @@ class MainWindow(QMainWindow):
 
     def _load_themes(self) -> None:
         self._themes = scan_themes(include_custom=True)
-        checked = set(self._settings.get("random_included", []))
+        mode = self._settings.get("random_pool_mode", "selected")
+        if mode == "all":
+            checked = {theme["id"] for theme in self._themes}
+        elif mode == "user_only":
+            checked = {theme["id"] for theme in self._themes if theme.get("user")}
+        else:
+            checked = set(self._settings.get("random_included", []))
         self._model.set_themes(self._themes, checked)
         self._update_random_menu()
         self._update_pin_combos()
+
+    def _update_random_menu(self) -> None:
+        menu = self._random_menu_btn.menu()
+        if menu is None:
+            self._init_random_menu()
+            return
+        menu.clear()
+        menu.addAction(tr("select_all_user_themes"), self._select_all_user_themes)
+        menu.addAction(tr("select_all_themes"), self._select_all_themes)
+        menu.addAction(tr("clear_pool"), self._clear_pool)
+
+    def _on_pool_model_changed(self, *_args: object) -> None:
+        checked = self._model.checked_ids()
+        self._settings["random_pool_mode"] = "selected"
+        self._settings["random_included"] = sorted(checked)
+        self._settings["random_included_initialized"] = True
+        self._settings["shuffle_bag"] = []
+        save_settings_file(self._settings)
+
+    def _set_pool(self, theme_ids: set[str], mode: str = "selected") -> None:
+        self._settings["random_pool_mode"] = mode
+        self._settings["random_included"] = sorted(theme_ids)
+        self._settings["random_included_initialized"] = True
+        self._settings["shuffle_bag"] = []
+        save_settings_file(self._settings)
+        self._model.set_themes(self._themes, theme_ids)
+        self._update_conflicts()
+
+    def _select_all_themes(self) -> None:
+        self._set_pool({theme["id"] for theme in self._themes})
+
+    def _select_all_user_themes(self) -> None:
+        self._set_pool({theme["id"] for theme in self._themes if theme.get("user")})
+
+    def _clear_pool(self) -> None:
+        self._set_pool(set())
+
+    def _set_triggers(self, triggers: list[str]) -> None:
+        wanted = sanitize_triggers(triggers)
+        self._settings["shuffle_triggers"] = [item for item in TRIGGER_IDS if item in wanted]
+        self._settings["random_enabled"] = "timer" in wanted
+        self._settings["random_on_start"] = "startup" in wanted
+        save_settings_file(self._settings)
+        self._update_ui_from_settings()
+        self._start_background_tasks()
+
+    def _set_legacy_mode(self, mode: str) -> None:
+        mapped = LEGACY_MODE_TO_TRIGGERS.get(mode)
+        if mapped is None:
+            return
+        self._settings["shuffle_click_counter"] = 0
+        self._settings["shuffle_bag"] = []
+        self._set_triggers(list(mapped))
 
     def _on_filter_clicked(self, btn: QPushButton) -> None:
         for b in [self._filter_all_btn, self._filter_user_btn, self._filter_system_btn, self._filter_pool_btn]:
@@ -1001,38 +1413,19 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
 
     def _show_theme_preview(self, theme_path: Path) -> None:
-        # Clear existing tiles
-        for i in reversed(range(self._preview_grid_layout.count())):
-            item = self._preview_grid_layout.itemAt(i)
-            if item and item.widget():
-                item.widget().deleteLater()
-
-        # Load theme info
-        info = load_theme_info(theme_path)
-        if not info:
+        theme_path = Path(theme_path)
+        if not load_theme_info(theme_path):
             return
-
-        # Get all cursor roles (including inherited)
-        chain = resolve_theme_inheritance_chain(info["id"])
-        all_roles = set()
-        for t in chain:
-            all_roles.update(t.get("cursor_files", []))
-
-        # Create tiles
-        row = col = 0
-        max_cols = 5
-        for role in sorted(all_roles):
-            tile = CursorPreviewTile(role, theme_path, size=self._size_slider.value())
-            tile.clicked.connect(lambda r: self._on_preview_tile_clicked(r))
-            self._preview_grid_layout.addWidget(tile, row, col)
-            col += 1
-            if col >= max_cols:
-                col = 0
-                row += 1
+        inherit = bool(self._settings.get("preview_inherit_parent", True))
+        size = int(self._size_slider.value())
+        for preview in (self._library_preview, self._detail_preview):
+            preview.inherit_enabled = inherit
+            preview.load_theme(theme_path, preferred_size=size, async_decode=True)
 
     def _on_preview_tile_clicked(self, role: str) -> None:
-        # Set in mapping tab
-        self._target_role_combo.setCurrentText(role)
+        index = self._target_role_combo.findData(role)
+        if index >= 0:
+            self._target_role_combo.setCurrentIndex(index)
         self._tabs.setCurrentWidget(self._preview_widget)
 
     # -----------------------------------------------------------------------
@@ -1045,70 +1438,122 @@ class MainWindow(QMainWindow):
             self._set_size(value)
         else:
             self._settings["size"] = value
+            save_settings_file(self._settings)
 
-    def _set_size(self, size: int) -> None:
-        self._settings["size"] = size
+    def _set_size(self, size: int) -> bool:
+        size = max(16, min(64, int(size)))
         active = self._settings.get("active_theme", "")
         if active:
-            self._backend.apply_theme(active, size)
+            ok, errors = self._backend.apply_theme(active, size)
+            if not ok:
+                self._toast_manager.show_toast(tr("theme_apply_failed") + ": " + "; ".join(errors), "error")
+                return False
+        self._settings["size"] = size
         save_settings_file(self._settings)
+        return True
 
     # -----------------------------------------------------------------------
     # Shuffle
     # -----------------------------------------------------------------------
 
-    def _shuffle_now(self, force: bool = False) -> None:
-        trigger = "force" if force else "manual"
+    def _shuffle_now(self, force: bool = False, trigger: str | None = None) -> bool:
+        trigger = "force" if force else (trigger or "manual")
         plan = plan_shuffle(self._themes, self._settings, trigger=trigger)
         self._settings["shuffle_bag"] = plan["shuffle_bag"]
         self._settings["role_bags"] = plan["role_bags"]
         self._settings["shuffle_click_counter"] = plan["click_counter"]
 
-        if plan["triggered"] and plan["choice"]:
-            self._apply_theme(plan["choice"]["id"])
-            self._settings["active_theme"] = plan["choice"]["id"]
-            self._settings["last_random_at"] = time.time()
-            record_shuffle_outcome(self._settings, plan["choice"]["id"])
-            self._toast_manager.show_toast(tr("shuffle_triggered"), "success")
-        elif plan["reason"] == "counted":
-            self._toast_manager.show_toast(
-                tr("shuffle_counted", count=plan["click_counter"], needed=plan["clicks_needed"]),
-                "info"
-            )
-        elif plan["reason"] == "cooldown":
-            self._toast_manager.show_toast(tr("conflict_too_frequent"), "warning")
-        elif plan["reason"] == "empty_pool":
-            self._toast_manager.show_toast("No themes in shuffle pool", "warning")
+        if not plan["triggered"] or not plan.get("choice"):
+            if plan["reason"] == "counted":
+                self._toast_manager.show_toast(
+                    tr("shuffle_counted", count=plan["click_counter"], needed=plan["clicks_needed"]),
+                    "info",
+                )
+            elif plan["reason"] == "cooldown":
+                self._toast_manager.show_toast(tr("conflict_too_frequent"), "warning")
+            elif plan["reason"] == "empty_pool":
+                self._toast_manager.show_toast(tr("no_themes_pool"), "warning")
+            save_settings_file(self._settings)
+            return False
 
+        choice = plan["choice"]
+        assignments = plan.get("role_assignments")
+        applied_id = choice["id"]
+        if assignments:
+            try:
+                theme_paths = {theme["id"]: Path(theme["path"]) for theme in self._themes}
+                applied_id, _path = generate_mixed_cursor_theme(
+                    theme_paths, assignments, get_user_theme_dirs()[0]
+                )
+            except (OSError, ValueError) as exc:
+                self._toast_manager.show_toast(tr("theme_apply_failed") + f": {exc}", "error")
+                save_settings_file(self._settings)
+                return False
+
+        ok, errors = self._backend.apply_theme(applied_id, int(self._settings.get("size", 24)))
+        if not ok:
+            self._toast_manager.show_toast(tr("theme_apply_failed") + ": " + "; ".join(errors), "error")
+            save_settings_file(self._settings)
+            return False
+
+        self._settings["active_theme"] = applied_id
+        self._settings["active_role_assignments"] = assignments or {}
+        self._settings["per_role_last_assignments"] = assignments or {}
+        self._settings["last_random_at"] = time.time()
+        self._settings["last_shuffle_theme_id"] = choice["id"]
+        record_shuffle_outcome(self._settings, choice["id"])
         save_settings_file(self._settings)
+        self._toast_manager.show_toast(tr("shuffle_triggered"), "success")
         self._update_ui_from_settings()
+        self._load_themes()
+        if trigger == "manual" and self._settings.get("reset_timer_on_manual", True):
+            self._start_shuffle_timer()
+        return True
 
-    def _apply_theme(self, theme_id: str) -> None:
+    def _apply_theme(self, theme_id: str) -> bool:
         size = int(self._settings.get("size", 24))
         ok, errors = self._backend.apply_theme(theme_id, size)
         if ok:
             self._settings["active_theme"] = theme_id
+            self._settings["active_role_assignments"] = {}
             save_settings_file(self._settings)
             self._toast_manager.show_toast(tr("theme_applied"), "success")
         else:
             self._toast_manager.show_toast(tr("theme_apply_failed") + ": " + "; ".join(errors), "error")
         self._update_ui_from_settings()
+        return ok
 
-    def _apply_theme_by_id(self, theme_id: str) -> None:
-        self._apply_theme(theme_id)
+    def _apply_theme_by_id(self, theme_id: str) -> bool:
+        return self._apply_theme(theme_id)
 
     def _apply_settings_to_ui(self) -> None:
+        self._size_slider.blockSignals(True)
         self._size_slider.setValue(int(self._settings.get("size", 24)))
+        self._size_slider.blockSignals(False)
+        self._size_label.setText(str(self._settings.get("size", 24)))
         self._instant_apply_cb.setChecked(self._settings.get("instant_size_apply", True))
+        triggers = set(sanitize_triggers(self._settings.get("shuffle_triggers")))
+        for trigger_id, data in self._trigger_widgets.items():
+            group = data["group"]
+            group.blockSignals(True)
+            group.setChecked(trigger_id in triggers)
+            group.blockSignals(False)
+            for key, widget in data["widgets"].items():
+                value = self._settings.get(key, "")
+                widget.blockSignals(True)
+                if isinstance(widget, QSpinBox):
+                    widget.setValue(int(value or 0))
+                elif isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(value))
+                elif isinstance(widget, QLineEdit):
+                    widget.setText(str(value))
+                widget.blockSignals(False)
+        self._shortcut_edit.setText(str(self._settings.get("hotkey", "")))
+        self._update_conflicts()
+        self._update_pin_combos()
 
     def _update_ui_from_settings(self) -> None:
-        self._size_label.setText(str(self._settings.get("size", 24)))
-        # Update trigger checkboxes
-        triggers = sanitize_triggers(self._settings.get("shuffle_triggers"))
-        for tid, data in self._trigger_widgets.items():
-            data["group"].setChecked(tid in triggers)
-        # Update pinned roles
-        self._update_pin_combos()
+        self._apply_settings_to_ui()
 
     # -----------------------------------------------------------------------
     # Automation Tab Handlers
@@ -1124,11 +1569,15 @@ class MainWindow(QMainWindow):
         self._settings["random_enabled"] = "timer" in self._settings["shuffle_triggers"]
         self._settings["random_on_start"] = "startup" in self._settings["shuffle_triggers"]
         save_settings_file(self._settings)
+        self._start_background_tasks()
         self._update_conflicts()
 
     def _on_setting_changed(self, key: str, value: Any) -> None:
         self._settings[key] = value
         save_settings_file(self._settings)
+        self._update_conflicts()
+        if key in {"interval_minutes", "schedule_times", "idle_minutes", "startup_delay_seconds"}:
+            self._start_background_tasks()
 
     def _update_conflicts(self) -> None:
         conflicts = detect_conflicts(self._settings)
@@ -1144,14 +1593,14 @@ class MainWindow(QMainWindow):
         theme_names = [""] + [t["id"] for t in self._themes]
         pinned = sanitize_pinned_roles(self._settings.get("pinned_roles"))
         for role, combo in self._pin_combos.items():
-            current = combo.currentData()
+            combo.blockSignals(True)
             combo.clear()
             combo.addItem(tr("not_pinned"), "")
             for tid in theme_names[1:]:
                 combo.addItem(tid, tid)
             idx = combo.findData(pinned.get(role, ""))
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
+            combo.setCurrentIndex(max(0, idx))
+            combo.blockSignals(False)
 
     def _on_pin_changed(self, role: str, index: int) -> None:
         combo = self._pin_combos[role]
@@ -1165,20 +1614,88 @@ class MainWindow(QMainWindow):
         save_settings_file(self._settings)
         self._update_conflicts()
 
+    def _base_theme_for_mapping(self) -> dict | None:
+        base_id = self._settings.get("custom_cursor_base_id") or self._settings.get("active_theme", "")
+        theme = next((item for item in self._themes if item["id"] == base_id), None)
+        if theme is None and base_id.startswith("CursorShuffle-"):
+            active = next((item for item in self._themes if item["id"] == base_id), None)
+            if active:
+                inherited = load_theme_info(Path(active["path"])) or {}
+                parent_id = inherited.get("inherits", "").split(",")[0].strip()
+                theme = next((item for item in self._themes if item["id"] == parent_id), None)
+                if theme:
+                    self._settings["custom_cursor_base_id"] = parent_id
+        return theme
+
+    def _rebuild_mapped_theme(self) -> None:
+        base = self._base_theme_for_mapping()
+        if base is None:
+            self._toast_manager.show_toast(tr("select_base_theme"), "warning")
+            return
+        base_id = base["id"]
+        self._settings["custom_cursor_base_id"] = base_id
+        mappings = dict(self._settings.get("cursor_mappings", {}) or {})
+        try:
+            if mappings:
+                custom_path = apply_cursor_mapping(base_id, mappings, Path(base["path"]))
+                theme_id = custom_path.name
+            else:
+                theme_id = base_id
+            save_settings_file(self._settings)
+            self._load_themes()
+            self._apply_theme(theme_id)
+            self._show_theme_preview(Path(custom_path) if mappings else Path(base["path"]))
+        except (OSError, ValueError) as exc:
+            self._toast_manager.show_toast(tr("theme_apply_failed") + f": {exc}", "error")
+
+    def _on_mapping_changed(self, *_args: object) -> None:
+        target = self._target_role_combo.currentData()
+        source = self._source_role_combo.currentData()
+        if not target or not source:
+            return
+        mappings = dict(self._settings.get("cursor_mappings", {}) or {})
+        if target == source:
+            mappings.pop(target, None)
+        else:
+            mappings[target] = source
+        self._settings["cursor_mappings"] = mappings
+        self._rebuild_mapped_theme()
+
+    def _reset_single_mapping(self) -> None:
+        target = self._target_role_combo.currentData()
+        mappings = dict(self._settings.get("cursor_mappings", {}) or {})
+        mappings.pop(target, None)
+        self._settings["cursor_mappings"] = mappings
+        self._rebuild_mapped_theme()
+
+    def _restore_all_mappings(self) -> None:
+        self._settings["cursor_mappings"] = {}
+        self._settings["active_role_assignments"] = {}
+        base = self._base_theme_for_mapping()
+        self._settings["custom_cursor_base_id"] = ""
+        if base is not None:
+            self._apply_theme(base["id"])
+            self._show_theme_preview(Path(base["path"]))
+        save_settings_file(self._settings)
+
     # -----------------------------------------------------------------------
     # Shortcut / Autostart / Tray
     # -----------------------------------------------------------------------
 
     def _capture_shortcut(self) -> None:
-        # Simple implementation - in reality would use a key capture dialog
         shortcut, ok = QInputDialog.getText(self, "Set Shortcut", "Enter shortcut (e.g., Ctrl+Alt+R):")
         if ok and shortcut:
+            previous = self._settings.get("hotkey", "")
             self._shortcut_edit.setText(shortcut)
-            self._settings["hotkey"] = shortcut
-            ok, msg = self._backend.set_global_shortcut(shortcut)
-            if ok:
+            if sys.platform == "win32":
+                self._backend._hotkey_hwnd = int(self.winId())
+            success, msg = self._backend.set_global_shortcut(shortcut)
+            if success:
+                self._settings["hotkey"] = shortcut
                 self._toast_manager.show_toast(tr("shortcut_set"), "success")
             else:
+                self._settings["hotkey"] = previous
+                self._shortcut_edit.setText(str(previous))
                 self._toast_manager.show_toast(msg, "error")
             save_settings_file(self._settings)
 
@@ -1224,8 +1741,33 @@ class MainWindow(QMainWindow):
             self._import_windows_cursor_zip(Path(folder))
 
     def _extract_and_import_theme(self, archive_path: Path) -> None:
-        # Implementation would extract and add theme
-        pass
+        target_root = get_user_theme_dirs()[0]
+        try:
+            target_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="cursor-shuffle-import-") as tmp:
+                extracted = extract_themes_safely(Path(archive_path), Path(tmp))
+                if not extracted:
+                    raise ValueError(tr("no_index_theme"))
+                # Validate every theme before installing any of them.
+                for theme_dir in extracted:
+                    if theme_dir.is_symlink() or not load_theme_info(theme_dir):
+                        raise ValueError(f"Invalid cursor theme: {theme_dir.name}")
+                installed: list[str] = []
+                for source in extracted:
+                    base = source.name
+                    target = target_root / base
+                    suffix = 2
+                    while target.exists() or target.is_symlink():
+                        target = target_root / f"{base}-{suffix}"
+                        suffix += 1
+                    shutil.move(str(source), str(target))
+                    installed.append(target.name)
+            self._load_themes()
+            self._toast_manager.show_toast(
+                tr("import_success") + ": " + ", ".join(installed), "success"
+            )
+        except Exception as exc:
+            self._toast_manager.show_toast(tr("import_failed") + f": {exc}", "error")
 
     def _import_windows_cursor_zip(self, source: Path) -> None:
         progress = QProgressDialog(tr("import_progress"), tr("cancel"), 0, 100, self)
@@ -1241,14 +1783,23 @@ class MainWindow(QMainWindow):
                 raise WindowsImportCancelled()
 
         try:
-            # Determine theme dir - use backend's theme directory
-            theme_dir = self._backend._get_theme_dir() if hasattr(self._backend, '_get_theme_dir') else Path.home() / ".local" / "share" / "icons"
-
-            result = build_windows_theme(source, theme_dir, progress=progress_cb)
+            theme_dir = get_user_theme_dirs()[0]
+            try:
+                result = build_windows_theme(source, theme_dir, progress=progress_cb)
+            except Win2xcurNotFoundError:
+                if sys.platform == "win32":
+                    raise
+                dialog = Win2xcurSetupDialog(self, self._translator)
+                if dialog.exec() != QDialog.DialogCode.Accepted or dialog.win2xcur_path is None:
+                    return
+                result = build_windows_theme(
+                    source, theme_dir, progress=progress_cb,
+                    win2xcur_path=dialog.win2xcur_path,
+                )
             self._toast_manager.show_toast(tr("import_success") + f": {result.display_name}", "success")
             self._load_themes()
         except WindowsImportCancelled:
-            self._toast_manager.show_toast("Import cancelled", "warning")
+            self._toast_manager.show_toast(tr("import_cancelled"), "warning")
         except Exception as e:
             self._toast_manager.show_toast(tr("import_failed") + f": {e}", "error")
         finally:
@@ -1274,9 +1825,11 @@ class MainWindow(QMainWindow):
             ok, msg = restore_from_backup(Path(file))
             progress.close()
             if ok:
+                self._settings = load_settings_file()
                 self._toast_manager.show_toast(tr("backup_restored") + f": {msg}", "success")
                 self._load_themes()
                 self._apply_settings_to_ui()
+                self._start_background_tasks()
             else:
                 self._toast_manager.show_toast(tr("backup_failed") + f": {msg}", "error")
 
@@ -1324,37 +1877,126 @@ class MainWindow(QMainWindow):
     # Background Tasks
     # -----------------------------------------------------------------------
 
-    def _start_background_tasks(self) -> None:
-        # Timer trigger
-        if "timer" in self._settings.get("shuffle_triggers", []):
-            interval = int(self._settings.get("interval_minutes", 30)) * 60 * 1000
-            self._shuffle_timer = QTimer(self)
-            self._shuffle_timer.timeout.connect(lambda: self._shuffle_now(force=False))
-            self._shuffle_timer.start(interval)
+    def _start_shuffle_timer(self) -> None:
+        if self._shuffle_timer is not None:
+            self._shuffle_timer.stop()
+            self._shuffle_timer.deleteLater()
+            self._shuffle_timer = None
+        if "timer" not in sanitize_triggers(self._settings.get("shuffle_triggers")):
+            return
+        interval = max(1, int(self._settings.get("interval_minutes", 30))) * 60 * 1000
+        self._shuffle_timer = QTimer(self)
+        self._shuffle_timer.setInterval(interval)
+        self._shuffle_timer.timeout.connect(lambda: self._shuffle_now(trigger="timer"))
+        self._shuffle_timer.start()
 
-        # Idle trigger
-        if "idle" in self._settings.get("shuffle_triggers", []) and idle_supported():
-            self._idle_timer = QTimer(self)
-            self._idle_timer.timeout.connect(self._check_idle)
-            self._idle_timer.start(30000)  # Check every 30s
+    def _start_background_tasks(self, include_startup: bool = False) -> None:
+        self._start_shuffle_timer()
+        for attribute in ("_idle_timer", "_schedule_timer"):
+            timer = getattr(self, attribute)
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+                setattr(self, attribute, None)
+        self._idle_triggered = False
+        triggers = sanitize_triggers(self._settings.get("shuffle_triggers"))
 
-        # Startup trigger
-        if "startup" in self._settings.get("shuffle_triggers", []):
-            delay = int(self._settings.get("startup_delay_seconds", 1)) * 1000
-            QTimer.singleShot(delay, lambda: self._shuffle_now(force=False))
+        if "idle" in triggers:
+            if idle_supported():
+                self._idle_timer = QTimer(self)
+                self._idle_timer.setInterval(5000)
+                self._idle_timer.timeout.connect(self._check_idle)
+                self._idle_timer.start()
+                self._check_idle()
+            else:
+                self._toast_manager.show_toast(
+                    tr("idle_unavailable"), "warning"
+                )
+
+        if "schedule" in triggers:
+            self._schedule_timer = QTimer(self)
+            self._schedule_timer.setInterval(1000)
+            self._schedule_timer.timeout.connect(self._check_schedule)
+            self._schedule_timer.start()
+            QTimer.singleShot(0, self._check_schedule)
+
+        if include_startup and "startup" in triggers:
+            delay = max(0, int(self._settings.get("startup_delay_seconds", 1))) * 1000
+            QTimer.singleShot(delay, lambda: self._shuffle_now(trigger="startup"))
+
+    def _check_schedule(self) -> None:
+        if "schedule" not in sanitize_triggers(self._settings.get("shuffle_triggers")):
+            return
+        current_minute = time.strftime("%H:%M")
+        configured = {f"{hour:02d}:{minute:02d}" for hour, minute in parse_schedule_times(self._settings.get("schedule_times"))}
+        fire_key = time.strftime("%Y-%m-%d ") + current_minute
+        if current_minute not in configured or self._settings.get("last_schedule_fired") == fire_key:
+            return
+        # Record the wall-clock slot before applying so a slow backend or a
+        # cooldown cannot fire the same schedule repeatedly within one minute.
+        self._settings["last_schedule_fired"] = fire_key
+        save_settings_file(self._settings)
+        self._shuffle_now(trigger="schedule")
 
     def _check_idle(self) -> None:
         idle = idle_seconds()
-        if idle is not None:
-            threshold = int(self._settings.get("idle_minutes", 5)) * 60
-            if idle >= threshold:
-                self._shuffle_now(force=False)
+        if idle is None:
+            return
+        threshold = max(1, int(self._settings.get("idle_minutes", 5))) * 60
+        if idle < threshold:
+            self._idle_triggered = False
+            return
+        if self._idle_triggered:
+            return
+        self._idle_triggered = True
+        self._shuffle_now(trigger="idle")
+
+    def _register_saved_shortcut(self) -> None:
+        shortcut = str(self._settings.get("hotkey", "")).strip()
+        if not shortcut:
+            return
+        if sys.platform == "win32":
+            self._backend._hotkey_hwnd = int(self.winId())
+        _ok, message = self._backend.set_global_shortcut(shortcut)
+        self._shortcut_edit.setText(shortcut)
+        if message and not _ok:
+            self._toast_manager.show_toast(message, "warning")
+
+    def _quit_application(self) -> None:
+        self._closing = True
+        for timer in (self._shuffle_timer, self._idle_timer, self._schedule_timer):
+            if timer is not None:
+                timer.stop()
+        self._backend.remove_global_shortcut()
+        save_settings_file(self._settings)
+        self._library_preview.close()
+        self._detail_preview.close()
+        if hasattr(self, "tray"):
+            self.tray.hide()
+        QCoreApplication.quit()
+
+    def nativeEvent(self, eventType: Any, message: Any) -> tuple[bool, int]:
+        if sys.platform == "win32" and message:
+            try:
+                import ctypes
+                import ctypes.wintypes
+
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0312 and int(msg.wParam) == self._backend._hotkey_id:
+                    QTimer.singleShot(0, lambda: self._shuffle_now(force=True))
+                    return True, 0
+            except (AttributeError, TypeError, ValueError, OSError):
+                pass
+        return super().nativeEvent(eventType, message)
 
     # -----------------------------------------------------------------------
     # Window Events
     # -----------------------------------------------------------------------
 
     def closeEvent(self, event: Any) -> None:
+        if self._closing:
+            event.accept()
+            return
         behavior = self._settings.get("close_behavior", "auto")
         if behavior == "quit" or (behavior == "auto" and not self.tray_supported):
             event.accept()

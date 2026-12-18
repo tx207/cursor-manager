@@ -14,6 +14,7 @@ AppDir/
 *.exe
 *.msi
 *.zip
+*.ico
 
 # IDE
 .vscode/

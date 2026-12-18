@@ -1,7 +1,9 @@
 """Windows-specific tests for Cursor Shuffle."""
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -20,8 +22,16 @@ class TestWindowsBackend(unittest.TestCase):
             "ctypes.wintypes": MagicMock(),
         })
         self.winreg_patcher.start()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.env_patcher = patch.dict(os.environ, {
+            "LOCALAPPDATA": self.tempdir.name,
+            "APPDATA": self.tempdir.name,
+        })
+        self.env_patcher.start()
 
     def tearDown(self) -> None:
+        self.env_patcher.stop()
+        self.tempdir.cleanup()
         self.winreg_patcher.stop()
 
     def test_windows_backend_import(self) -> None:
@@ -35,17 +45,19 @@ class TestWindowsBackend(unittest.TestCase):
         """Test Windows theme directory path."""
         from cursor_shuffle.windows.platform_backend import WindowsBackend
         with patch.dict("os.environ", {"LOCALAPPDATA": r"C:\Users\Test\AppData\Local"}):
-            backend = WindowsBackend()
+            backend = object.__new__(WindowsBackend)
             theme_dir = backend._get_theme_dir()
-            self.assertEqual(str(theme_dir), r"C:\Users\Test\AppData\Local\cursor-shuffle\themes")
+            expected = Path(r"C:\Users\Test\AppData\Local") / "cursor-shuffle" / "themes"
+            self.assertEqual(theme_dir, expected)
 
     def test_settings_dir(self) -> None:
         """Test Windows settings directory path."""
         from cursor_shuffle.windows.platform_backend import WindowsBackend
         with patch.dict("os.environ", {"APPDATA": r"C:\Users\Test\AppData\Roaming"}):
-            backend = WindowsBackend()
+            backend = object.__new__(WindowsBackend)
             settings_dir = backend._get_settings_dir()
-            self.assertEqual(str(settings_dir), r"C:\Users\Test\AppData\Roaming\cursor-shuffle")
+            expected = Path(r"C:\Users\Test\AppData\Roaming") / "cursor-shuffle"
+            self.assertEqual(settings_dir, expected)
 
     def test_canonical_to_win_mapping(self) -> None:
         """Test canonical role to Windows registry name mapping."""
@@ -61,6 +73,30 @@ class TestWindowsBackend(unittest.TestCase):
         self.assertEqual(WIN_CURSOR_MAP["Arrow"], "default")
         self.assertEqual(WIN_CURSOR_MAP["Hand"], "pointer")
         self.assertEqual(WIN_CURSOR_MAP["Wait"], "wait")
+
+    def test_apply_uses_shared_native_theme_layout(self) -> None:
+        from cursor_shuffle.windows import platform_backend as module
+
+        backend = module.WindowsBackend()
+        theme = backend._get_theme_dir() / "Demo"
+        cursors = theme / "cursors"
+        cursors.mkdir(parents=True)
+        (theme / "index.theme").write_text(
+            "[Icon Theme]\nName=Demo\nPlatform=Windows\nCursorFormat=cur-ani\n",
+            encoding="utf-8",
+        )
+        (cursors / "default.cur").write_bytes(b"cur")
+        (cursors / "wait.ani").write_bytes(b"ani")
+        registry = MagicMock()
+        key = MagicMock()
+        registry.CreateKey.return_value.__enter__.return_value = key
+        backend._refresh_cursors = MagicMock()
+        with patch.object(module, "winreg", registry):
+            ok, errors = backend.apply_theme("Demo", 24)
+        self.assertTrue(ok, errors)
+        values = {call.args[1]: call.args[4] for call in registry.SetValueEx.call_args_list}
+        self.assertTrue(values["Arrow"].endswith(str(Path("cursors") / "default.cur")))
+        self.assertTrue(values["Wait"].endswith(str(Path("cursors") / "wait.ani")))
 
 
 class TestWindowsCursorParsing(unittest.TestCase):
@@ -105,9 +141,9 @@ Hand="hand.cur"
         try:
             display_name, roles = parse_install_inf(inf_path)
             self.assertEqual(display_name, "Test Cursor Scheme")
-            self.assertEqual(roles.get("Arrow"), "arrow.cur")
-            self.assertEqual(roles.get("Wait"), "wait.ani")
-            self.assertEqual(roles.get("Hand"), "hand.cur")
+            self.assertEqual(roles.get("default"), "arrow.cur")
+            self.assertEqual(roles.get("wait"), "wait.ani")
+            self.assertEqual(roles.get("pointer"), "hand.cur")
         finally:
             inf_path.unlink()
 
@@ -116,10 +152,6 @@ Hand="hand.cur"
         self.assertEqual(_normalise_key("Arrow (Working)"), "arrowworking")
         self.assertEqual(_normalise_key("Busy_Animated_Cursor"), "busyanimatedcursor")
         self.assertEqual(_normalise_key("normal_select"), "normalselect")
-
-
-# Need to import tempfile for the test above
-import tempfile
 
 
 if __name__ == "__main__":

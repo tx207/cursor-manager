@@ -11,12 +11,20 @@ Unicode True
 ;--------------------------------------------------------------------
 ; Configuration
 ;--------------------------------------------------------------------
-!define APP_NAME "Cursor Shuffle"
-!define APP_ID "io.github.tx207.cursor-shuffle"
+!ifndef APP_NAME
+    !define APP_NAME "Cursor Shuffle"
+!endif
+!ifndef APP_ID
+    !define APP_ID "io.github.tx207.cursor-shuffle"
+!endif
 !define PUBLISHER "tx207"
 !define WEBSITE "https://github.com/tx207/cursor-shuffle"
-!define VERSION "1.0.1"
-!define ARCH "x64"
+!ifndef VERSION
+    !define VERSION "1.1.0"
+!endif
+!ifndef ARCH
+    !define ARCH "x64"
+!endif
 
 !ifndef OUTPUT
     !define OUTPUT "Cursor_Shuffle_Setup_${VERSION}_${ARCH}.exe"
@@ -61,7 +69,7 @@ RequestExecutionLevel user
 ; Version & Metadata (after MUI_LANGUAGE so ${LANG_ENGLISH} is defined)
 ;--------------------------------------------------------------------
 !ifndef VI_VERSION
-    !define VI_VERSION "1.0.1.0"
+    !define VI_VERSION "1.1.0.0"
 !endif
 VIProductVersion "${VI_VERSION}"
 VIFileVersion "${VI_VERSION}"

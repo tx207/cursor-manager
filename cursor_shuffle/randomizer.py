@@ -7,8 +7,8 @@ import os
 import random
 import re
 import shutil
-import subprocess
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import LEGACY_CONFIG_DIRS
@@ -81,19 +81,33 @@ LEGACY_MODE_TO_TRIGGERS: dict[str, tuple[str, ...]] = {
 }
 
 
+def get_config_dir() -> Path:
+    """Return the per-user configuration directory for the current OS."""
+    import sys
+
+    config_dir = WIN_CONFIG_DIR if sys.platform == "win32" else CONFIG_DIR
+    config_dir.mkdir(parents=True, exist_ok=True)
+    return config_dir
+
+
+def get_cache_dir() -> Path:
+    """Return the per-user cache directory for the current OS."""
+    import sys
+
+    cache_dir = LOCALAPPDATA / "cursor-shuffle" / "cache" if sys.platform == "win32" else CACHE_DIR
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
 def _get_config_file() -> Path:
     """Get the platform-appropriate config file path."""
-    import sys
-    if sys.platform == "win32":
-        WIN_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        return WIN_CONFIG_FILE
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    return CONFIG_FILE
+    return get_config_dir() / "settings.json"
 
 
 def default_settings() -> dict:
     return {
         "active_theme": "",
+        "active_role_assignments": {},
         "size": 24,
         "interval_minutes": 30,
         "random_enabled": False,
@@ -102,6 +116,7 @@ def default_settings() -> dict:
         "random_included_initialized": False,
         "shuffle_bag": [],
         "last_random_at": 0.0,
+        "last_shuffle_theme_id": "",
         "reset_timer_on_manual": True,
         "hotkey": "Ctrl+Alt+R",
         "gnome_shortcut": "<Primary><Alt>r",
@@ -119,6 +134,7 @@ def default_settings() -> dict:
         "shuffle_click_counter": 0,
         "startup_delay_seconds": 1,
         "schedule_times": "08:00,12:00,18:00",
+        "last_schedule_fired": "",
         "idle_minutes": 5,
         "per_role_random_percent": 100,
         "per_role_avoid_last": True,
@@ -190,6 +206,22 @@ def migrate_triggers(cfg: dict) -> None:
     cfg["random_enabled"] = "timer" in cfg["shuffle_triggers"]
     cfg["random_on_start"] = "startup" in cfg["shuffle_triggers"]
 
+    # Keep persisted/user-edited values inside the ranges exposed by the UI.
+    limits = {
+        "interval_minutes": (1, 1440, 30),
+        "clicks_per_shuffle": (1, 100, 5),
+        "startup_delay_seconds": (0, 60, 1),
+        "idle_minutes": (1, 480, 5),
+        "per_role_random_percent": (10, 100, 100),
+        "auto_cooldown_seconds": (0, 600, AUTO_TRIGGER_COOLDOWN_SECONDS),
+    }
+    for key, (minimum, maximum, fallback) in limits.items():
+        try:
+            value = int(cfg.get(key, fallback))
+        except (TypeError, ValueError):
+            value = int(fallback)
+        cfg[key] = max(minimum, min(maximum, value))
+
 
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
@@ -204,11 +236,38 @@ def parse_schedule_times(raw: object) -> list[tuple[int, int]]:
     return sorted(out)
 
 
-def next_schedule_time(now: float | None = None) -> tuple[int, int] | None:
+def _next_schedule_datetime(now: float | None = None, raw_times: object = None) -> datetime | None:
     import time as _time
-    now = _time.time() if now is None else now
-    times = parse_schedule_times("08:00,12:00,18:00")  # Will be overridden by settings
+
+    timestamp = _time.time() if now is None else now
+    current = datetime.fromtimestamp(timestamp)
+    if isinstance(raw_times, dict):
+        raw_times = raw_times.get("schedule_times", "")
+    times = parse_schedule_times(
+        default_settings()["schedule_times"] if raw_times is None else raw_times
+    )
+    for day_offset in (0, 1):
+        day = current + timedelta(days=day_offset)
+        for hour, minute in times:
+            candidate = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate > current:
+                return candidate
     return None
+
+
+def next_schedule_time(now: float | None = None, raw_times: object = None) -> tuple[int, int] | None:
+    """Return the next ``(hour, minute)``, including next-day rollover."""
+    candidate = _next_schedule_datetime(now, raw_times)
+    return (candidate.hour, candidate.minute) if candidate is not None else None
+
+
+def seconds_until_next_schedule(now: float | None = None, raw_times: object = None) -> float | None:
+    """Return seconds until the next configured local wall-clock time."""
+    import time as _time
+
+    timestamp = _time.time() if now is None else now
+    candidate = _next_schedule_datetime(timestamp, raw_times)
+    return max(0.0, (candidate - datetime.fromtimestamp(timestamp)).total_seconds()) if candidate else None
 
 
 # ---------------------------------------------------------------------------
@@ -231,23 +290,49 @@ def load_settings_file(config_file: Path | None = None) -> dict:
     for k, v in defaults.items():
         data.setdefault(k, v)
     migrate_triggers(data)
+    data["pinned_roles"] = sanitize_pinned_roles(data.get("pinned_roles"))
+    data["active_role_assignments"] = canonical_role_assignments(data.get("active_role_assignments"))
+    data["per_role_last_assignments"] = canonical_role_assignments(data.get("per_role_last_assignments"))
+    if not isinstance(data.get("schedule_times"), str):
+        data["schedule_times"] = defaults["schedule_times"]
+    if not isinstance(data.get("random_included"), list):
+        data["random_included"] = []
+    else:
+        data["random_included"] = [item for item in data["random_included"] if isinstance(item, str)]
+    if not isinstance(data.get("shuffle_bag"), list):
+        data["shuffle_bag"] = []
+    if not isinstance(data.get("role_bags"), dict):
+        data["role_bags"] = {}
+    else:
+        data["role_bags"] = {
+            str(role): [item for item in value if isinstance(item, str)]
+            for role, value in data["role_bags"].items()
+            if role in CANONICAL_ROLES and isinstance(value, list)
+        }
     return data
 
 
 def save_settings_file(settings: dict, config_file: Path | None = None) -> None:
     cfg_file = config_file or _get_config_file()
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write: write to temp file then rename
-    tmp = cfg_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cfg_file.parent,
+            prefix=f".{cfg_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp = Path(handle.name)
+            json.dump(settings, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
         tmp.replace(cfg_file)
-    except OSError:
-        try:
+    finally:
+        if tmp is not None and tmp.exists():
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +353,11 @@ def sanitize_pinned_roles(pinned: object) -> dict[str, str]:
         for role, theme_id in pinned.items()
         if role in CANONICAL_ROLES and isinstance(theme_id, str) and theme_id
     }
+
+
+def canonical_role_assignments(assignments: object) -> dict[str, str]:
+    """Validate persisted per-role theme assignments."""
+    return sanitize_pinned_roles(assignments)
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +416,6 @@ def _plan_per_role(
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
     rng = rng or random
     pinned = {r: tid for r, tid in sanitize_pinned_roles(settings.get("pinned_roles")).items() if tid in all_ids}
-    randomised = set(settings.get("pinned_roles", {}).keys())  # Not used directly
     try:
         percent = max(10, min(100, int(settings.get("per_role_random_percent", 100))))
     except (TypeError, ValueError):
@@ -419,28 +508,27 @@ def plan_shuffle(
     # --- cooldown between automatic rotations ------------------------------
     if trigger not in ("manual", "force"):
         cooldown = get_auto_cooldown(settings)
-        last = float(settings.get("last_random_at", 0.0) or 0.0)
+        try:
+            last = float(settings.get("last_random_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
         if cooldown > 0 and last > 0 and (now - last) < cooldown:
             result["reason"] = "cooldown"
             return result
 
-    current_id = settings.get("active_theme", "")
+    current_id = settings.get("last_shuffle_theme_id") or settings.get("active_theme", "")
     all_ids = {t["id"] for t in themes}
     pinned = {r: tid for r, tid in sanitize_pinned_roles(settings.get("pinned_roles")).items() if tid in all_ids}
 
     # --- per-role situation: independent bag per cursor function ----------
     if "per_role" in triggers or trigger == "per_role":
-        try:
-            percent = max(10, min(100, int(settings.get("per_role_random_percent", 100))))
-        except (TypeError, ValueError):
-            percent = 100
-        base_id: str | None = None
-        base_choice = None
-        if percent < 100:
-            base_id, result["shuffle_bag"] = bag_draw(
-                pool_ids, result["shuffle_bag"], exclude_id=current_id, rng=rng,
-            )
-            base_choice = next(t for t in pool if t["id"] == base_id)
+        # Always draw a base theme.  It is used for roles kept at the base
+        # percentage, as a fallback for missing cursor files, and by callers
+        # that record the shuffle outcome.
+        base_id, result["shuffle_bag"] = bag_draw(
+            pool_ids, result["shuffle_bag"], exclude_id=current_id, rng=rng,
+        )
+        base_choice = next(t for t in pool if t["id"] == base_id)
         assignments, new_bags = _plan_per_role(
             pool_ids, all_ids, settings, rng, base_id=base_id,
         )
@@ -552,20 +640,14 @@ def detect_conflicts(settings: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def idle_seconds() -> float | None:
-    exe = shutil.which("xprintidle")
-    if not exe:
-        return None
-    try:
-        out = subprocess.run([exe], capture_output=True, text=True, timeout=3)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    try:
-        return max(0.0, float(out.stdout.strip()) / 1000.0)
-    except ValueError:
-        return None
+    """Compatibility wrapper; use the active platform backend."""
+    from .platform_factory import get_backend
+
+    return get_backend().idle_seconds()
 
 
 def idle_supported() -> bool:
-    return shutil.which("xprintidle") is not None
+    """Compatibility wrapper; use the active platform backend."""
+    from .platform_factory import get_backend
+
+    return get_backend().idle_supported()

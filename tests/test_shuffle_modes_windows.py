@@ -38,6 +38,7 @@ from cursor_shuffle import ui as ui_module  # noqa: E402
 from cursor_shuffle.ui import (  # noqa: E402
     BLZ_DOWNLOAD_LINKS,
     BLZ_OFFICIAL_LINK_KEYS,
+    BLZ_HIGHLIGHT_LINK_KEYS,
     BlzGuideDialog,
     CheckerboardCanvas,
     CursorPreviewWidget,
@@ -506,7 +507,7 @@ class TestWindowsCursorImport(unittest.TestCase):
             log = root / "win2xcur.log"
             with patch.object(wc_module, "find_win2xcur", return_value=fake), \
                     patch.dict(os.environ, {"FAKE_WIN2XCUR_LOG": str(log)}):
-                result = build_windows_theme(src, icons)
+                result = build_windows_theme(src, icons, native=False)
             self.assertEqual(result.theme_id, "My-Windows-Theme")
             self.assertEqual(set(result.roles_found), {"default", "wait", "pointer"})
 
@@ -539,9 +540,25 @@ class TestWindowsCursorImport(unittest.TestCase):
                 for f in src.iterdir():
                     z.write(f, f.name)
             with patch.object(wc_module, "find_win2xcur", return_value=fake):
-                result2 = build_windows_theme(zip_path, icons)
+                result2 = build_windows_theme(zip_path, icons, native=False)
             self.assertEqual(result2.theme_id, "My-Windows-Theme-2")
             self.assertTrue((result2.theme_path / "index.theme").is_file())
+
+    def test_native_windows_import_copies_cur_and_ani_without_converter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "pack"
+            src.mkdir()
+            make_dib_cur(src / "Arrow.cur")
+            make_ani(src / "Wait.ani", frames=2)
+            with patch.object(wc_module, "find_win2xcur", return_value=None):
+                result = build_windows_theme(src, root / "icons", native=True)
+            self.assertEqual(result.converted_files, 0)
+            self.assertTrue((result.theme_path / "cursors" / "default.cur").is_file())
+            self.assertTrue((result.theme_path / "cursors" / "wait.ani").is_file())
+            self.assertEqual(load_theme_info(result.theme_path)["format"], "windows")
+            frames = wc_module.parse_windows_cursor(result.theme_path / "cursors" / "wait.ani", 16)
+            self.assertEqual(len(frames), 2)
 
     def test_install_inf_strings_section_at_bottom(self):
         # Real-world INF layout: [Strings] comes AFTER the registry entries
@@ -569,7 +586,7 @@ class TestWindowsCursorImport(unittest.TestCase):
             fake = make_fake_win2xcur(root / "bin")
             with patch.object(wc_module, "find_win2xcur", return_value=fake), \
                     self.assertRaises(ValueError):
-                build_windows_theme(evil, root / "icons")
+                build_windows_theme(evil, root / "icons", native=False)
 
 
 class TestWin2xcurDetection(unittest.TestCase):
@@ -607,7 +624,7 @@ class TestWin2xcurDetection(unittest.TestCase):
             make_dib_cur(src / "Arrow.cur")
             with patch.object(wc_module, "find_win2xcur", return_value=None):
                 with self.assertRaises(Win2xcurNotFoundError) as ctx:
-                    build_windows_theme(src, root / "icons")
+                    build_windows_theme(src, root / "icons", native=False)
             message = str(ctx.exception)
             self.assertIn(".local/bin/win2xcur", message)
             self.assertIn("win2xcur", message)
@@ -696,18 +713,19 @@ class TestWin2xcurDetection(unittest.TestCase):
             fake = make_fake_win2xcur(root / "bin")
             dest = root / "icons"
             with patch.object(wc_module, "find_win2xcur", return_value=None):
-                result = build_windows_theme(src, dest, win2xcur_path=fake)
+                result = build_windows_theme(src, dest, win2xcur_path=fake, native=False)
             self.assertTrue((result.theme_path / "cursors" / "default").is_file())
             # The validation error is friendly and localized, never a raw repr.
             with patch.object(wc_module, "find_win2xcur", return_value=None):
                 with self.assertRaises(Win2xcurNotFoundError):
-                    build_windows_theme(src, dest)
+                    build_windows_theme(src, dest, native=False)
 
     def test_flatpak_guards_use_localized_messages(self):
         from cursor_shuffle import platform_backend as pb
 
+        backend = pb.LinuxBackend()
         with patch.object(pb, "IS_FLATPAK", True):
-            ok, msg = pb.set_desktop_launcher_installed(True)
+            ok, msg = backend.set_desktop_launcher_installed(True)
             self.assertTrue(ok)
             self.assertEqual(Translator("en").tr("launcher_flatpak_managed"), msg)
 
@@ -715,53 +733,47 @@ class TestWin2xcurDetection(unittest.TestCase):
             patch.object(pb, "IS_FLATPAK", False),
             patch("cursor_shuffle.platform_backend.shutil.which", return_value=None),
         ):
-            ok, msg = pb.set_flatpak_cursor_override(True)
+            ok, msg = backend.set_flatpak_cursor_override(True)
             self.assertFalse(ok)
             self.assertEqual(Translator("en").tr("flatpak_cli_missing"), msg)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg = root / "config"
-            data = root / "data"
             with (
                 patch.object(pb, "IS_FLATPAK", True),
-                patch.object(pb, "HOME", root),
-                patch.object(pb, "XDG_CONFIG_HOME", cfg),
-                patch.object(pb, "XDG_DATA_HOME", data),
-                patch.object(pb, "LOCAL_SHARE_THEMES", data / "icons"),
-                patch.object(pb, "get_user_theme_dirs", return_value=(data / "icons",)),
-                patch.object(pb, "desktop_environment", return_value="xfce"),
+                patch.object(backend, "HOME", root),
+                patch.object(backend, "XDG_CONFIG_HOME", root / "config"),
+                patch.object(backend, "XDG_DATA_HOME", root / "data"),
+                patch.object(backend, "desktop_environment", return_value="xfce"),
                 patch("cursor_shuffle.platform_backend.shutil.which", return_value=None),
-                patch.object(pb, "run", return_value=(True, "")),
+                patch.object(backend, "run", return_value=(True, "")),
             ):
-                ok, errors = pb.apply_theme("Demo", 24)
+                ok, errors = backend.apply_theme("Demo", 24)
             self.assertTrue(ok)
-            self.assertTrue(any("XFCE" in e and "Flatpak" in e for e in errors), errors)
-            self.assertIn("Demo", (cfg / "gtk-3.0" / "settings.ini").read_text())
-            self.assertTrue((data / "icons" / "default" / "index.theme").is_file())
+            self.assertTrue(any("XFCE" in error and "Flatpak" in error for error in errors), errors)
+            self.assertFalse((root / "config" / "gtk-3.0" / "settings.ini").exists())
 
         with (
             patch.object(pb, "IS_FLATPAK", False),
             patch("cursor_shuffle.platform_backend.shutil.which", return_value="/usr/bin/flatpak"),
-            patch.object(pb, "run", return_value=(True, "+ xdg-data/icons:ro\n+ xdg-config/gtk-3.0:ro")) as run_mock,
+            patch.object(backend, "run", return_value=(True, "+ xdg-data/icons:ro\n+ xdg-config/gtk-3.0:ro")) as run_mock,
         ):
-            self.assertTrue(pb.is_flatpak_cursor_override_enabled())
-            ok, _msg = pb.set_flatpak_cursor_override(True)
+            self.assertTrue(backend.is_flatpak_cursor_override_enabled())
+            ok, _msg = backend.set_flatpak_cursor_override(True)
             self.assertTrue(ok)
             args = run_mock.call_args.args[0]
             self.assertIn("--filesystem=xdg-data/icons:ro", args)
             self.assertIn("--filesystem=~/.icons:ro", args)
-            ok, _msg = pb.set_flatpak_cursor_override(False)
+            ok, _msg = backend.set_flatpak_cursor_override(False)
             self.assertTrue(ok)
             args = run_mock.call_args.args[0]
             self.assertIn("--nofilesystem=xdg-data/icons", args)
 
-        # Flatpak gsettings is refused with a clear message when the dconf GIO module is absent.
         with (
             patch.object(pb, "IS_FLATPAK", True),
-            patch.object(pb, "_flatpak_dconf_module_available", return_value=False),
+            patch.object(backend, "_flatpak_dconf_module_available", return_value=False),
         ):
-            ok, msg = pb.run(["gsettings", "get", "x", "y"])
+            ok, msg = backend.run(["gsettings", "get", "x", "y"])
             self.assertFalse(ok)
             self.assertEqual(Translator("en").tr("msg_flatpak_dconf_missing"), msg)
 
@@ -823,7 +835,7 @@ class TestBackupRestore(unittest.TestCase):
 
             target_icons = root / "other" / "icons"
             target_settings = default_settings()
-            result = restore_backup(archive, target_icons, settings=target_settings)
+            result = restore_backup(archive, target_icons, settings=target_settings, safety_backup_dir=root / "safety")
             self.assertEqual(sorted(result["restored_themes"]), ["PackA", "PackB"])
             self.assertEqual(target_settings["size"], 48)
             self.assertEqual(target_settings["interval_minutes"], 15)
@@ -965,8 +977,12 @@ class TestMixedThemeAndCursorFix(unittest.TestCase):
 
 
 class TestBlzGuideAndVersion(unittest.TestCase):
-    def test_version_is_1_0_0(self):
-        self.assertEqual(APP_VERSION, "1.0.0")
+    def test_version_matches_package_metadata(self):
+        import re
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(APP_VERSION, match.group(1))
 
     def test_blz_guide_defaults_to_unseen(self):
         self.assertFalse(default_settings()["blz_guide_seen"])
@@ -986,6 +1002,14 @@ class TestBlzGuideAndVersion(unittest.TestCase):
         keys = [key for key, _url in BLZ_DOWNLOAD_LINKS]
         for key in BLZ_OFFICIAL_LINK_KEYS:
             self.assertLess(keys.index(key), 2)  # official channels listed first
+
+    def test_kofi_links_are_highlighted_above_other_blz_links(self):
+        self.assertEqual(BLZ_HIGHLIGHT_LINK_KEYS, {"blz_link_kofi", "blz_link_kofi_shop"})
+        dialog = BlzGuideDialog(None, Translator("en"))
+        highlighted = [frame for frame in dialog.findChildren(ui_module.QFrame) if frame.objectName() == "kofiHighlight"]
+        self.assertEqual(len(highlighted), 2)
+        dialog.close()
+        dialog.deleteLater()
 
     def test_blz_guide_dialog_builds_with_open_buttons(self):
         from PySide6.QtWidgets import QPushButton

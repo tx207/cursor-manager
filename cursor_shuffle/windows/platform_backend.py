@@ -10,11 +10,14 @@ import ctypes
 import ctypes.wintypes
 import getpass
 import os
-import shlex
 import subprocess
 import sys
-import winreg
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:  # Allows parser/unit tests on non-Windows hosts.
+    winreg = None  # type: ignore[assignment]
 
 from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QSystemTrayIcon
@@ -122,57 +125,57 @@ class WindowsBackend:
     # -----------------------------------------------------------------------
 
     def apply_theme(self, theme_id: str, size: int) -> tuple[bool, list[str]]:
-        """Apply a cursor theme by writing to HKCU\\Control Panel\\Cursors."""
-        ok_any = False
+        """Apply native CUR/ANI files from the shared theme layout via HKCU."""
         errors: list[str] = []
-
+        if winreg is None:
+            return False, ["Windows Registry is unavailable on this platform"]
         theme_path = self._get_theme_path(theme_id)
-        if not theme_path.is_dir():
-            errors.append(f"Theme directory not found: {theme_path}")
-            return False, errors
+        if theme_path.is_symlink() or not theme_path.is_dir():
+            return False, [f"Theme directory not found: {theme_path}"]
 
-        # Verify we have at least the default cursor
-        default_cursor = theme_path / "default.cur"
-        if not default_cursor.is_file():
-            # Try to find any .cur file as fallback
-            cursors = list(theme_path.glob("*.cur"))
-            if not cursors:
-                errors.append(f"No cursor files found in theme: {theme_id}")
-                return False, errors
-            default_cursor = cursors[0]
+        # Imported themes live in cursors/ and may mix .cur and .ani files.
+        # Use the same inheritance/alias resolver as scan and preview.
+        from ..xcursor import find_cursor_file, load_theme_info
+
+        resolved: dict[str, Path] = {}
+        for role in CANONICAL_ROLES:
+            cursor = find_cursor_file(theme_path, role)
+            if cursor is not None and cursor.suffix.lower() in (".cur", ".ani"):
+                resolved[role] = cursor.resolve()
+        default_cursor = resolved.get("default") or next(iter(resolved.values()), None)
+        if default_cursor is None:
+            return False, [f"No native cursor files found in theme: {theme_id}"]
 
         try:
-            # Open/Create the Cursors registry key
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CURSOR_REGISTRY_KEY) as key:
-                # Set each cursor role
-                for canonical_role, win_name in CANONICAL_TO_WIN.items():
-                    cursor_file = theme_path / f"{canonical_role}.cur"
-                    if not cursor_file.is_file():
-                        # Fallback to default cursor for missing roles
-                        cursor_file = default_cursor
-
-                    # Write the full path to the cursor file
-                    winreg.SetValueEx(key, win_name, 0, winreg.REG_EXPAND_SZ, str(cursor_file))
-
-                # Also set the default scheme name (for display)
-                winreg.SetValueEx(key, "Scheme Source", 0, winreg.REG_SZ, theme_id)
-
-            # Notify system of the change
+                for role, win_name in CANONICAL_TO_WIN.items():
+                    cursor_file = resolved.get(role, default_cursor)
+                    winreg.SetValueEx(key, win_name, 0, winreg.REG_SZ, str(cursor_file))
+                info = load_theme_info(theme_path) or {}
+                display_name = info.get("name", theme_id)
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, display_name)
+                winreg.SetValueEx(key, "Scheme Source", 0, winreg.REG_SZ, display_name)
             self._refresh_cursors()
-            ok_any = True
-
-        except OSError as e:
-            errors.append(f"Registry write failed: {e}")
-
-        return ok_any, errors
+            return True, errors
+        except OSError as exc:
+            return False, [f"Registry write failed: {exc}"]
 
     def _refresh_cursors(self) -> None:
         """Call SystemParametersInfo to refresh system cursors."""
         try:
             user32 = ctypes.windll.user32
-            user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
-        except Exception:
-            pass  # Best effort
+            user32.SystemParametersInfoW.argtypes = [
+                ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+                ctypes.wintypes.LPVOID, ctypes.wintypes.UINT,
+            ]
+            user32.SystemParametersInfoW.restype = ctypes.wintypes.BOOL
+            if not user32.SystemParametersInfoW(
+                SPI_SETCURSORS, 0, None, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except (OSError, AttributeError):
+            # Registry values are still persisted; the next login will reload.
+            pass
 
     # -----------------------------------------------------------------------
     # Session & Environment Info
@@ -208,8 +211,8 @@ class WindowsBackend:
             else:
                 script_path = Path(sys.argv[0]).resolve()
 
-        # Quote the path in case it contains spaces
-        quoted = shlex.quote(str(script_path))
+        # Windows uses CommandLineToArgvW quoting, not POSIX shell quoting.
+        quoted = subprocess.list2cmdline([str(script_path)])
         if args:
             return f"{quoted} {args}"
         return quoted
@@ -254,12 +257,21 @@ class WindowsBackend:
         """Create/remove a Start Menu shortcut using PowerShell."""
         try:
             if enabled:
-                cmd = self.build_cli_command("", entry_script)
+                if entry_script:
+                    target = Path(entry_script).resolve()
+                elif getattr(sys, "frozen", False):
+                    target = Path(sys.executable).resolve()
+                else:
+                    target = Path(sys.argv[0]).resolve()
+                arguments = "" if target.suffix.lower() != ".py" else f'"{target}"'
+                if target.suffix.lower() == ".py":
+                    target = Path(sys.executable).resolve()
                 script = f"""
 $shortcutPath = "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\{APP_NAME}.lnk"
 $wsh = New-Object -ComObject WScript.Shell
 $shortcut = $wsh.CreateShortcut($shortcutPath)
-$shortcut.TargetPath = "{cmd}"
+$shortcut.TargetPath = $env:CURSOR_SHUFFLE_TARGET
+$shortcut.Arguments = $env:CURSOR_SHUFFLE_ARGUMENTS
 $shortcut.Description = "Manage and rotate Windows cursor themes"
 $shortcut.Save()
 """
@@ -268,6 +280,7 @@ $shortcut.Save()
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    env={**os.environ, "CURSOR_SHUFFLE_TARGET": str(target), "CURSOR_SHUFFLE_ARGUMENTS": arguments},
                 )
                 if result.returncode == 0:
                     return True, tr("launcher_installed")
@@ -368,13 +381,20 @@ if (Test-Path $shortcutPath) {{ Remove-Item $shortcutPath }}
 
         try:
             user32 = ctypes.windll.user32
+            hwnd = getattr(self, "_hotkey_hwnd", None)
             # Unregister any existing hotkey first
-            user32.UnregisterHotKey(None, self._hotkey_id)
+            user32.UnregisterHotKey(hwnd, self._hotkey_id)
 
-            if user32.RegisterHotKey(None, self._hotkey_id, mods, vk):
+            user32.RegisterHotKey.argtypes = [
+                ctypes.wintypes.HWND, ctypes.c_int, ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+            ]
+            user32.RegisterHotKey.restype = ctypes.wintypes.BOOL
+            user32.UnregisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+            user32.UnregisterHotKey.restype = ctypes.wintypes.BOOL
+            if user32.RegisterHotKey(hwnd, self._hotkey_id, mods | 0x4000, vk):  # MOD_NOREPEAT
                 self._hotkey_registered = True
                 return True, tr("hotkey_registered")
-            return False, tr("hotkey_failed")
+            return False, f"{tr('hotkey_failed')} (Win32 error {ctypes.get_last_error()})"
         except Exception as e:
             return False, str(e)
 
@@ -383,7 +403,7 @@ if (Test-Path $shortcutPath) {{ Remove-Item $shortcutPath }}
         try:
             user32 = ctypes.windll.user32
             if self._hotkey_registered:
-                user32.UnregisterHotKey(None, self._hotkey_id)
+                user32.UnregisterHotKey(getattr(self, "_hotkey_hwnd", None), self._hotkey_id)
                 self._hotkey_registered = False
             return True, tr("hotkey_removed")
         except Exception as e:
@@ -399,13 +419,16 @@ if (Test-Path $shortcutPath) {{ Remove-Item $shortcutPath }}
             lii = LASTINPUTINFO()
             lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
             user32 = ctypes.windll.user32
+            user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+            user32.GetLastInputInfo.restype = ctypes.wintypes.BOOL
+            get_tick_count64 = getattr(user32, "GetTickCount64", None)
+            if get_tick_count64:
+                get_tick_count64.restype = ctypes.c_uint64
+                tick_count = get_tick_count64()
+            else:
+                user32.GetTickCount.restype = ctypes.wintypes.DWORD
+                tick_count = user32.GetTickCount()
             if user32.GetLastInputInfo(ctypes.byref(lii)):
-                # Use GetTickCount64 if available (Vista+) to avoid 49-day wraparound
-                get_tick_count64 = getattr(user32, "GetTickCount64", None)
-                if get_tick_count64:
-                    tick_count = get_tick_count64()
-                else:
-                    tick_count = user32.GetTickCount()
                 idle_ms = tick_count - lii.dwTime
                 # Handle potential wraparound (shouldn't happen with GetTickCount64)
                 if idle_ms < 0:
@@ -424,12 +447,8 @@ if (Test-Path $shortcutPath) {{ Remove-Item $shortcutPath }}
     # -----------------------------------------------------------------------
 
     def can_listen_global_mouse_clicks(self) -> tuple[bool, str]:
-        """Windows supports global mouse hooks (with limitations)."""
-        # Note: Low-level hooks (WH_MOUSE_LL) require the hook to be in a DLL
-        # or the thread to have a message loop. For simplicity, we return True
-        # but the actual implementation would need a separate thread with a message loop.
-        return True, "win32_hook"
+        """Report capability honestly; shuffle presses are not global mouse hooks."""
+        return False, "global-mouse-hook-not-implemented"
 
 
-# Backward compatibility alias
-LinuxBackend = None  # Will be set by platform_factory when on Linux
+__all__ = ["WindowsBackend", "WIN_CURSOR_MAP", "CANONICAL_TO_WIN"]

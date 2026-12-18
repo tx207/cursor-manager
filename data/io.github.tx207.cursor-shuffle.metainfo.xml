@@ -11,7 +11,7 @@
     <ul>
       <li>One random mechanism (Shuffle Bag) with six trigger situations</li>
       <li>Pin a fixed cursor per role (pointer, text, wait, …)</li>
-      <li>Built-in Windows .cur/.ani import with automatic Xcursor conversion</li>
+      <li>Native Windows .cur/.ani import; Linux conversion through win2xcur</li>
       <li>Live cursor previews with hotspot and animation</li>
       <li>Deep desktop integration: GNOME, KDE, XFCE, Hyprland, GTK3/4</li>
       <li>Backup &amp; restore across distributions</li>
@@ -37,9 +37,9 @@
     </screenshot>
   </screenshots>
   <releases>
-    <release version="1.1.0" date="2026-12-17">
+    <release version="1.1.0" date="2026-12-18">
       <description>
-        <p>Windows support added: native Registry-based theme management, NSIS installer, portable ZIP.</p>
+        <p>Native Windows cursor themes, asynchronous CUR/ANI/Xcursor previews, reliable triggers, safe backup/restore, and reproducible Windows packaging.</p>
       </description>
     </release>
   </releases>

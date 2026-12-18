@@ -1,96 +1,101 @@
-"""Generate cursors_scalable directory for GNOME Shell (Wayland).
-
-GNOME Shell on Wayland requires a scalable cursor theme (SVG-based) for
-proper scaling. This module generates a minimal scalable theme that
-references the Xcursor theme's PNG frames.
-"""
+"""Generate an SVG-backed scalable cursor theme for GNOME/Wayland."""
 
 from __future__ import annotations
 
-import hashlib
+import base64
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from .randomizer import CANONICAL_ROLES
-from .xcursor import extract_preview_frames, get_user_theme_dirs, load_theme_info
-
+from .windows_cursor import SYMLINK_ALIASES
+from .xcursor import extract_preview_frames, image_to_png_bytes, load_theme_info
 
 SCALABLE_THEME_DIR = Path.home() / ".local" / "share" / "icons" / "cursor-shuffle-scalable"
 
 
 def _generate_svg_cursor(png_data: bytes, size: int, xhot: int, yhot: int) -> str:
-    """Generate a minimal SVG that embeds the PNG as an image."""
-    import base64
-    png_b64 = base64.b64encode(png_data).decode("ascii")
-    return f'''<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
-  <image x="0" y="0" width="{size}" height="{size}" href="data:image/png;base64,{png_b64}"/>
-</svg>'''
+    encoded = base64.b64encode(png_data).decode("ascii")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{size}" height="{size}" viewBox="0 0 {size} {size}" '
+        f'data-xhot="{xhot}" data-yhot="{yhot}">\n'
+        f'  <image x="0" y="0" width="{size}" height="{size}" '
+        f'href="data:image/png;base64,{encoded}" xlink:href="data:image/png;base64,{encoded}"/>\n'
+        '</svg>'
+    )
 
 
-def ensure_scalable_cursor_theme(
-    theme_path: Path,
-    theme_id: str,
-    size: int,
-    icons_root: Path,
-) -> tuple[bool, str]:
-    """Generate a scalable cursor theme for GNOME Shell.
-
-    Returns (success, message).
-    """
+def ensure_scalable_cursor_theme(theme_path: Path, theme_id: str, size: int, icons_root: Path) -> tuple[bool, str]:
+    """Generate a complete scalable theme atomically under ``icons_root``."""
+    staging: Path | None = None
     try:
-        theme_info = load_theme_info(theme_path)
-        if not theme_info:
+        theme_path, icons_root = Path(theme_path), Path(icons_root)
+        if not load_theme_info(theme_path):
             return False, f"Theme not found: {theme_id}"
-
-        # Create scalable theme directory
+        size = max(1, int(size))
+        icons_root.mkdir(parents=True, exist_ok=True)
         scalable_dir = icons_root / f"{theme_id}-scalable"
-        cursors_dir = scalable_dir / "cursors"
-        scalable_dir.mkdir(parents=True, exist_ok=True)
-        cursors_dir.mkdir(exist_ok=True)
-
-        # Generate SVG for each canonical role
+        staging = Path(tempfile.mkdtemp(prefix=f".{theme_id}-scalable-", dir=icons_root))
+        cursors_dir = staging / "cursors"
+        cursors_dir.mkdir()
+        generated = 0
+        fallback: Path | None = None
         for role in CANONICAL_ROLES:
             frames = extract_preview_frames(theme_path, role, preferred_size=size)
+            if not frames and role != "default":
+                frames = extract_preview_frames(theme_path, "default", preferred_size=size)
             if not frames:
                 continue
-            png_data, xhot, yhot, delay = frames[0]
-
-            # For scalable theme, we create an SVG that references the PNG
-            # GNOME's scalable cursor theme format uses .cursor files that are SVGs
-            svg_content = _generate_svg_cursor(png_data, size, xhot, yhot)
+            image, xhot, yhot, _delay = frames[0]
+            png_data = image_to_png_bytes(image)
+            if not png_data:
+                continue
             cursor_file = cursors_dir / role
-            cursor_file.write_text(svg_content, encoding="utf-8")
-
-        # Create symlinks for aliases
-        from .windows_cursor import SYMLINK_ALIASES
+            cursor_file.write_text(_generate_svg_cursor(png_data, size, xhot, yhot), encoding="utf-8")
+            generated += 1
+            if role == "default":
+                fallback = cursor_file
+        if generated == 0:
+            raise ValueError("No decodable cursor frames")
+        if fallback is None:
+            fallback = next(cursors_dir.iterdir())
+        for role in CANONICAL_ROLES:
+            path = cursors_dir / role
+            if not path.exists():
+                os.symlink(fallback.name, path)
         for anchor, aliases in SYMLINK_ALIASES.items():
-            if (cursors_dir / anchor).exists():
-                for alias in aliases:
-                    link = cursors_dir / alias
-                    if not link.exists() and not link.is_symlink():
-                        try:
-                            os.symlink(anchor, link)
-                        except OSError:
-                            pass
-
-        # Write index.theme
-        (scalable_dir / "index.theme").write_text(
+            anchor_path = cursors_dir / anchor
+            if not anchor_path.exists():
+                continue
+            for alias in aliases:
+                link = cursors_dir / alias
+                if not link.exists() and not link.is_symlink():
+                    os.symlink(anchor, link)
+        (staging / "index.theme").write_text(
             "[Icon Theme]\n"
             f"Name={theme_id} (Scalable)\n"
-            f"Comment=Scalable version for GNOME Shell\n"
-            f"Inherits={theme_id}\n"
-            "Scalable=true\n",
+            "Comment=Scalable version generated by Cursor Shuffle\n"
+            f"Inherits={theme_id}\n",
             encoding="utf-8",
         )
-
+        if scalable_dir.exists():
+            shutil.rmtree(scalable_dir)
+        os.replace(staging, scalable_dir)
+        staging = None
         return True, f"Generated scalable theme at {scalable_dir}"
-    except Exception as e:
-        return False, f"Failed to generate scalable theme: {e}"
+    except Exception as exc:
+        return False, f"Failed to generate scalable theme: {exc}"
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def remove_scalable_cursor_theme(theme_id: str, icons_root: Path) -> None:
-    """Remove generated scalable theme."""
-    scalable_dir = icons_root / f"{theme_id}-scalable"
-    if scalable_dir.is_dir():
-        shutil.rmtree(scalable_dir, ignore_errors=True)
+    scalable_dir = Path(icons_root) / f"{theme_id}-scalable"
+    if scalable_dir.is_symlink():
+        scalable_dir.unlink()
+    elif scalable_dir.is_dir():
+        shutil.rmtree(scalable_dir)

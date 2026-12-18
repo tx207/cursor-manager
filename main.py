@@ -16,21 +16,22 @@ if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
 
 try:
     import PySide6.QtWidgets  # noqa: F401
-except ModuleNotFoundError:
+except ImportError as import_error:
     root_dir = Path(__file__).resolve().parent
-    venv_python = root_dir / ".venv" / "bin" / "python"
-    run_script = root_dir / "run.sh"
+    if sys.platform == "win32":
+        venv_python = root_dir / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_python = root_dir / ".venv" / "bin" / "python"
 
     if venv_python.is_file() and Path(sys.executable).resolve() != venv_python.resolve():
         os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
-    elif run_script.is_file():
+
+    # Never try to execute a POSIX shell script on Windows.  run.sh is only a
+    # convenience fallback on POSIX and must not hide the original Qt error.
+    run_script = root_dir / "run.sh"
+    if sys.platform != "win32" and run_script.is_file():
         os.execv("/bin/bash", ["/bin/bash", str(run_script), *sys.argv[1:]])
-    else:
-        # On Windows, try the venv there
-        win_venv = root_dir / ".venv" / "Scripts" / "python.exe"
-        if win_venv.is_file() and Path(sys.executable).resolve() != win_venv.resolve():
-            os.execv(str(win_venv), [str(win_venv), str(Path(__file__).resolve()), *sys.argv[1:]])
-        sys.exit("Missing dependency: PySide6. Run ./run.sh or pip install -r requirements.txt")
+    sys.exit(f"Missing dependency: PySide6 ({import_error}). Install requirements.txt in the active Python environment.")
 
 from cursor_shuffle.app import main
 

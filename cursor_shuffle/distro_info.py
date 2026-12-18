@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+_OS_RELEASE_PATHS = (Path("/etc/os-release"), Path("/usr/lib/os-release"))
+
+
 @dataclass
 class DistroInfo:
     id: str              # Normalized ID (e.g., "ubuntu", "fedora", "arch")
@@ -20,12 +23,14 @@ class DistroInfo:
 def read_os_release() -> dict[str, str]:
     """Parse /etc/os-release into a dict."""
     data: dict[str, str] = {}
-    path = Path("/etc/os-release")
-    if not path.is_file():
-        return data
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    content = ""
+    for path in _OS_RELEASE_PATHS:
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+            break
+        except OSError:
+            continue
+    if not content:
         return data
 
     for line in content.splitlines():
@@ -167,5 +172,34 @@ def get_win2xcur_install_commands(distro: DistroInfo | None = None) -> tuple[str
     if distro is None:
         distro = detect_distro()
 
-    commands = WIN2XCUR_SETUP_COMMANDS.get(distro.win2xcur_id, WIN2XCUR_SETUP_COMMANDS["generic"])
+    commands = WIN2XCUR_SETUP_COMMANDS.get(distro.win2xcur_id, WIN2XCUR_SETUP_COMMANDS["other"])
     return commands
+
+
+def distro_setup_key() -> str:
+    """Return the setup-command key, using ``other`` for unknown distros."""
+    info = detect_distro()
+    direct = {
+        "ubuntu": "ubuntu", "debian": "debian", "kali": "debian",
+        "linuxmint": "debian", "mint": "debian", "pop": "ubuntu",
+        "elementary": "ubuntu", "zorin": "ubuntu", "neon": "ubuntu",
+        "fedora": "fedora", "rhel": "fedora", "rocky": "fedora",
+        "almalinux": "fedora", "centos": "fedora", "arch": "arch",
+        "manjaro": "arch", "endeavouros": "arch", "artix": "arch",
+        "garuda": "arch", "opensuse-tumbleweed": "opensuse",
+        "opensuse-leap": "opensuse", "opensuse": "opensuse", "sles": "opensuse",
+        "alpine": "alpine",
+    }
+    if info.id in direct:
+        return direct[info.id]
+    id_like = read_os_release().get("ID_LIKE", "").lower().split()
+    for family in id_like:
+        if family in direct:
+            return direct[family]
+    return "other"
+
+
+def distro_label() -> str:
+    """Return the distribution's human-readable name without inventing one."""
+    info = detect_distro()
+    return read_os_release().get("PRETTY_NAME") or info.name or "Linux"

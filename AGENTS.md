@@ -14,9 +14,10 @@ The project targets Python 3.10 or later and is licensed under GPL-3.0-only.
 - `cursor_shuffle/randomizer.py` — Shuffle Bag, triggers, and per-role pins.
 - `cursor_shuffle/platform_factory.py` — Runtime platform/backend selection.
 - `cursor_shuffle/platform_backend.py` — Linux platform integration.
-- `cursor_shuffle/platform_backend_win.py` — Windows platform integration.
-- `cursor_shuffle/xcursor.py` — Xcursor parsing, discovery, and caching.
-- `cursor_shuffle/windows_cursor.py` — `.cur`/`.ani` parsing and `install.inf` handling.
+- `cursor_shuffle/windows/platform_backend.py` — Windows Registry/Win32 integration.
+- `cursor_shuffle/xcursor.py` — shared theme discovery/resolution and Xcursor parsing.
+- `cursor_shuffle/cur_image.py` — bounded native CUR/ANI preview decoding.
+- `cursor_shuffle/windows_cursor.py` — `install.inf` handling and cross-platform pack installation.
 - `cursor_shuffle/backup.py` — Portable backup and restore.
 - `cursor_shuffle/archive_safe.py` — Safe archive extraction and path traversal protection.
 - `cursor_shuffle/i18n.py` — English and Vietnamese translations.
@@ -66,10 +67,13 @@ pip install pyinstaller
 Windows:
 
 ```powershell
-.venv\Scripts\pip.exe install pyinstaller pywin32 pillow
-.venv\Scripts\python.exe -m PyInstaller cursor-shuffle-win.spec
-.\build-windows.ps1
+.venv\Scripts\pip.exe install pyinstaller pillow
+.\build-windows.ps1 -Version 1.1.0 -Arch x64
+# Portable ZIP without NSIS:
+.\build-windows.ps1 -SkipNSIS
 ```
+
+The build script generates the ICO, checks native command exit codes and keeps portable ZIP creation independent of NSIS. Windows Registry, hotkey, autostart and installer behavior still require a real Windows smoke test.
 
 When changing the application name, version, desktop integration, or runtime resources, verify `pyproject.toml`, `data/`, `flatpak/`, `AppDir/`, PyInstaller specifications, and installer scripts remain synchronized.
 
