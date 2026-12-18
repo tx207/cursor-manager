@@ -227,17 +227,28 @@ def main() -> None:
     app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName(APP_ID)
 
-    from .ui import CURSOR_SHUFFLE_STYLESHEET, MainWindow
+    try:
+        from .ui import CURSOR_SHUFFLE_STYLESHEET, MainWindow
 
-    app.setStyleSheet(CURSOR_SHUFFLE_STYLESHEET)
-
-    w = MainWindow(start_hidden=background_mode)
-    if background_mode:
-        if w.tray is not None and w.tray.isVisible() and w.tray_supported:
-            w.hide()
+        app.setStyleSheet(CURSOR_SHUFFLE_STYLESHEET)
+        w = MainWindow(start_hidden=background_mode)
+        if background_mode:
+            if w.tray is not None and w.tray.isVisible() and w.tray_supported:
+                w.hide()
+            else:
+                w.showMinimized()
         else:
-            w.showMinimized()
-    else:
-        w.show()
+            w.show()
+    except Exception as exc:
+        # A windowed Python build can otherwise fail before showing any UI.
+        # Keep the traceback on stderr and make the failure visible to users.
+        import traceback
+        traceback.print_exc()
+        try:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, APP_NAME, f"{type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+        sys.exit(1)
 
     sys.exit(app.exec())

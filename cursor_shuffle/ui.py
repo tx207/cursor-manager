@@ -404,19 +404,36 @@ class CursorPreviewTile(QFrame):
     def _load_preview(self) -> None:
         self.set_frames(extract_preview_frames(self.theme_dir, self.role, self.preview_size))
 
+    def clear_frames(self) -> None:
+        """Release decoded images and stop this tile's animation."""
+        self._animation_timer.stop()
+        self._frames.clear()
+        self._frame_index = 0
+        self._pixmap = None
+        self._display_pixmap = None
+        self._image_label.clear()
+
     def set_frames(self, frames: list) -> None:
         """Populate a tile on the GUI thread from decoded QImage frames."""
         self._animation_timer.stop()
         self._frames = list(frames)
+        self._frame_index = 0
         self._pixmap = None
         self._display_pixmap = None
         if self._frames:
             self._update_frame(0)
-            if len(self._frames) > 1:
-                self._animation_timer.start(max(1, self._frames[0][3] or 100))
+            if len(self._frames) > 1 and self.isVisible() and self.underMouse():
+                self._start_animation()
         else:
             self._image_label.clear()
             self.setToolTip(f"{self.role}\n{tr('preview_no_frame')}")
+
+    def _start_animation(self) -> None:
+        if len(self._frames) <= 1 or not self.isVisible():
+            return
+        if not self._animation_timer.isActive():
+            delay = self._frames[self._frame_index][3] or 100
+            self._animation_timer.start(max(1, delay))
 
     def _update_frame(self, index: int) -> None:
         if not self._frames:
@@ -446,6 +463,9 @@ class CursorPreviewTile(QFrame):
             self._animation_timer.setInterval(max(1, delay or 100))
 
     def _next_frame(self) -> None:
+        if not self.isVisible():
+            self._animation_timer.stop()
+            return
         if len(self._frames) > 1:
             self._update_frame((self._frame_index + 1) % len(self._frames))
 
@@ -453,10 +473,16 @@ class CursorPreviewTile(QFrame):
         if self._display_pixmap is not None and not self._display_pixmap.isNull():
             self.setCursor(QCursor(self._display_pixmap, self._display_hotspot.x(), self._display_hotspot.y()))
         super().enterEvent(event)
+        self._start_animation()
 
     def leaveEvent(self, event: QEvent) -> None:
+        self._animation_timer.stop()
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         super().leaveEvent(event)
+
+    def hideEvent(self, event: QEvent) -> None:
+        self._animation_timer.stop()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -547,13 +573,15 @@ class _PreviewWorker(QThread):
 
     def run(self) -> None:
         try:
-            decoded = []
             for role in self.roles:
                 if self.isInterruptionRequested():
                     return
-                decoded.append((role, extract_preview_frames(self.theme, role, self.size)))
-            if not self.isInterruptionRequested():
-                self.completed.emit(self.generation, decoded)
+                frames = extract_preview_frames(self.theme, role, self.size)
+                if self.isInterruptionRequested():
+                    return
+                # Emit per role so the GUI can show tiles progressively and the
+                # worker does not retain every decoded image until the end.
+                self.completed.emit(self.generation, [(role, frames)])
         except Exception as exc:
             self.failed.emit(self.generation, str(exc))
 
@@ -575,6 +603,7 @@ class CursorPreviewWidget(QWidget):
         self._tiles: list[tuple[str, CursorPreviewTile]] = []
         self._workers: dict[int, _PreviewWorker] = {}
         self._generation = 0
+        self._loaded_key: tuple[str, int, bool] | None = None
         outer = QVBoxLayout(self)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -583,26 +612,45 @@ class CursorPreviewWidget(QWidget):
         self._scroll.setWidget(self._grid_widget)
         outer.addWidget(self._scroll)
 
-    def _clear(self) -> None:
+    def cancel(self, wait: bool = False) -> None:
+        """Invalidate pending work and release the current tiles."""
         self._generation += 1
-        for worker in self._workers.values():
+        self._loaded_key = None
+        # Keep worker references until finished; destroying a running QThread
+        # is unsafe. The generation check makes stale results harmless.
+        workers = list(self._workers.items())
+        for _generation, worker in workers:
             worker.requestInterruption()
-        self._workers.clear()
+        for _role, tile in self._tiles:
+            tile.clear_frames()
         while self._grid.count():
             item = self._grid.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self._tiles.clear()
+        if wait:
+            for generation, worker in workers:
+                if worker.isRunning():
+                    worker.wait(2000)
+                if not worker.isRunning():
+                    self._workers.pop(generation, None)
+
+    def _clear(self) -> None:
+        self.cancel()
 
     def load_theme(self, theme_dir: Path, preferred_size: int = 24, async_decode: bool = True) -> None:
         self._clear()
         generation = self._generation
         theme_dir = Path(theme_dir)
+        self._loaded_key = (str(theme_dir.resolve()), preferred_size, self.inherit_enabled)
         cursors_dir = theme_dir / "cursors"
-        roles = sorted(
-            {path.name for path in cursors_dir.iterdir() if path.is_file() or path.is_symlink()},
-            key=str.lower,
-        ) if cursors_dir.is_dir() else []
+        try:
+            roles = sorted(
+                {path.name for path in cursors_dir.iterdir() if path.is_file() or path.is_symlink()},
+                key=str.lower,
+            ) if cursors_dir.is_dir() else []
+        except OSError:
+            roles = []
         if self.inherit_enabled:
             roles = sorted(set(roles) | set(CANONICAL_ROLES), key=str.lower)
         if not roles:
@@ -641,13 +689,7 @@ class CursorPreviewWidget(QWidget):
             self.setToolTip(message)
 
     def closeEvent(self, event: QEvent) -> None:
-        workers = list(self._workers.values())
-        self._workers.clear()
-        for worker in workers:
-            worker.requestInterruption()
-        for worker in workers:
-            if worker.isRunning():
-                worker.wait(2000)
+        self.cancel(wait=True)
         super().closeEvent(event)
 
 
@@ -901,6 +943,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._click_counter = 0
         self._blz_guide_dialog: BlzGuideDialog | None = None
+        self._preview_theme_path: Path | None = None
 
         self._init_ipc()
         self._init_ui()
@@ -1010,6 +1053,7 @@ class MainWindow(QMainWindow):
 
         # Menu bar
         self._init_menu()
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
     def _create_library_tab(self) -> QWidget:
         widget = QWidget()
@@ -1322,16 +1366,18 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(self)
         self.tray.setIcon(_load_app_icon())
         self.tray.setToolTip(APP_NAME)
+        self.tray.activated.connect(self._on_tray_activated)
 
-        tray_menu = QMenu()
-        tray_menu.addAction(tr("shuffle_now"), lambda: self._shuffle_now(force=False))
-        tray_menu.addSeparator()
-        tray_menu.addAction(tr("apply_theme"), self._show_and_apply)
-        tray_menu.addSeparator()
-        tray_menu.addAction(tr("import_blz_guide"), self._show_blz_guide)
-        tray_menu.addSeparator()
-        tray_menu.addAction("&Quit", self._quit_application)
-        self.tray.setContextMenu(tray_menu)
+        # Keep both the Python reference and Qt parent alive for the tray menu.
+        self._tray_menu = QMenu(self)
+        self._tray_menu.addAction(tr("shuffle_now"), lambda: self._shuffle_now(force=False))
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction(tr("apply_theme"), self._show_and_apply)
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction(tr("import_blz_guide"), self._show_blz_guide)
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction("&Quit", self._quit_application)
+        self.tray.setContextMenu(self._tray_menu)
 
         tray_available, _ = self._backend.detect_tray_support()
         self.tray_supported = tray_available
@@ -1406,15 +1452,43 @@ class MainWindow(QMainWindow):
     # Preview
     # -----------------------------------------------------------------------
 
+    def _current_preview(self) -> CursorPreviewWidget | None:
+        current = self._tabs.currentWidget()
+        if current is self._preview_widget:
+            return self._detail_preview
+        if current is self._library_widget:
+            return self._library_preview
+        return None
+
+    def _load_current_preview(self, force: bool = False) -> None:
+        theme_path = self._preview_theme_path
+        if theme_path is None:
+            return
+        preview = self._current_preview()
+        if preview is None:
+            return
+        inherit = bool(self._settings.get("preview_inherit_parent", True))
+        size = int(self._size_slider.value())
+        key = (str(theme_path.resolve()), size, inherit)
+        if not force and preview._loaded_key == key and preview._tiles:
+            return
+        preview.inherit_enabled = inherit
+        preview.load_theme(theme_path, preferred_size=size, async_decode=True)
+
+    def _on_tab_changed(self, index: int) -> None:
+        current = self._tabs.widget(index)
+        if current is not self._library_widget:
+            self._library_preview.cancel()
+        if current is not self._preview_widget:
+            self._detail_preview.cancel()
+        self._load_current_preview()
+
     def _show_theme_preview(self, theme_path: Path) -> None:
         theme_path = Path(theme_path)
         if not load_theme_info(theme_path):
             return
-        inherit = bool(self._settings.get("preview_inherit_parent", True))
-        size = int(self._size_slider.value())
-        for preview in (self._library_preview, self._detail_preview):
-            preview.inherit_enabled = inherit
-            preview.load_theme(theme_path, preferred_size=size, async_decode=True)
+        self._preview_theme_path = theme_path
+        self._load_current_preview(force=True)
 
     def _on_preview_tile_clicked(self, role: str) -> None:
         index = self._target_role_combo.findData(role)
@@ -1957,6 +2031,13 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._show_and_apply()
+
     # -----------------------------------------------------------------------
     # Background Tasks
     # -----------------------------------------------------------------------
@@ -2076,6 +2157,19 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     # Window Events
     # -----------------------------------------------------------------------
+
+    def showEvent(self, event: QEvent) -> None:
+        super().showEvent(event)
+        self._load_current_preview()
+
+    def hideEvent(self, event: QEvent) -> None:
+        for preview in (
+            getattr(self, "_library_preview", None),
+            getattr(self, "_detail_preview", None),
+        ):
+            if preview is not None:
+                preview.cancel()
+        super().hideEvent(event)
 
     def closeEvent(self, event: Any) -> None:
         if self._closing:
