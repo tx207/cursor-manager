@@ -38,6 +38,7 @@ if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
 
 $ROOT = $PSScriptRoot
 Set-Location $ROOT
+$VENV_PYTHON = Join-Path $ROOT ".venv\Scripts\python.exe"
 $DIST_DIR = "$ROOT\dist\cursor-shuffle"
 $OUTPUT_DIR = "$ROOT\dist"
 $INSTALLER_NAME = "Cursor_Shuffle_Setup_${Version}_${Arch}.exe"
@@ -126,11 +127,6 @@ if (-not $SkipPyInstaller) {
         Write-Error "Error: PyInstaller failed or did not create cursor-shuffle.exe"
         exit 1
     }
-
-    Write-Host "`n==> Running PyInstaller..." -ForegroundColor Yellow
-    Remove-Item -Recurse -Force "$ROOT\dist", "$ROOT\build", $APPDIR -ErrorAction SilentlyContinue
-    & $VENV_PYTHON -m PyInstaller --noconfirm --clean "$ROOT\cursor-shuffle-win.spec"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 # Create portable ZIP
@@ -197,22 +193,6 @@ if (-not $SkipNSIS) {
             exit 1
         }
     }
-
-    $NSIS_SCRIPT = "$ROOT\installer.nsi"
-    if (-not (Test-Path $NSIS_SCRIPT)) { throw "NSIS script not found: $NSIS_SCRIPT" }
-    $PACKAGE_SOURCE = if ($SkipPortable) { $DIST_DIR } else { $PORTABLE_DIR }
-    $NSIS_DEFINES = @(
-        "/DVERSION=$Version",
-        "/DARCH=$Arch",
-        "/DVI_VERSION=$VI_VERSION",
-        "/DOUTPUT=$OUTPUT_DIR\$INSTALLER_NAME",
-        "/DSOURCEDIR=$PACKAGE_SOURCE"
-    )
-    Remove-Item -Force "$OUTPUT_DIR\$INSTALLER_NAME" -ErrorAction SilentlyContinue
-    & $MAKENSIS $NSIS_DEFINES $NSIS_SCRIPT
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    if (-not (Test-Path "$OUTPUT_DIR\$INSTALLER_NAME")) { throw "NSIS completed without creating $INSTALLER_NAME" }
-    Write-Host "==> NSIS installer created: $INSTALLER_NAME" -ForegroundColor Green
 }
 
 Write-Host "`n==> Build completed successfully!" -ForegroundColor Cyan
