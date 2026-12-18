@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import os
 import struct
+import subprocess
 import sys
-from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
 
 from .i18n import tr
+from .randomizer import CANONICAL_ROLES
 
 IS_FLATPAK = os.environ.get("FLATPAK_ID") is not None
 SYSTEM_THEME_DIRS = (Path("/usr/share/icons"), Path("/usr/local/share/icons"))
@@ -52,9 +54,10 @@ def get_system_theme_dirs() -> tuple[Path, ...]:
 
 def get_user_theme_dirs() -> tuple[Path, ...]:
     if sys.platform == "win32":
-        return (_windows_theme_dir(),)
-    dirs = [USER_THEMES]
-    if LEGACY_USER_THEMES.is_dir() and LEGACY_USER_THEMES not in dirs:
+        localappdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        return (localappdata / "cursor-shuffle" / "themes",)
+    dirs = [LOCAL_SHARE_THEMES]
+    if LEGACY_USER_THEMES.is_dir():
         dirs.append(LEGACY_USER_THEMES)
     return tuple(dirs)
 

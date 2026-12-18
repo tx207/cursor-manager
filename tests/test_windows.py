@@ -1,7 +1,9 @@
 """Windows-specific tests for Cursor Shuffle."""
 from __future__ import annotations
 
+import importlib
 import os
+import pkgutil
 import sys
 import tempfile
 import unittest
@@ -152,6 +154,60 @@ Hand="hand.cur"
         self.assertEqual(_normalise_key("Arrow (Working)"), "arrowworking")
         self.assertEqual(_normalise_key("Busy_Animated_Cursor"), "busyanimatedcursor")
         self.assertEqual(_normalise_key("normal_select"), "normalselect")
+
+
+class TestStartupSmoke(unittest.TestCase):
+    """Regression tests for CLI dispatch, module imports, and MainWindow startup."""
+
+    def test_run_headless_cli_does_not_raise_unbound_local(self) -> None:
+        from cursor_shuffle.app import run_headless_cli
+
+        fake_backend = MagicMock()
+        with patch("cursor_shuffle.app.get_backend", return_value=fake_backend):
+            self.assertEqual(run_headless_cli(["--version"]), 0)
+            self.assertEqual(run_headless_cli(["--list-triggers"]), 0)
+            self.assertEqual(run_headless_cli([]), -1)
+
+    def test_all_submodules_import_cleanly(self) -> None:
+        import cursor_shuffle
+        from cursor_shuffle import randomizer, xcursor
+
+        self.assertEqual(xcursor.CANONICAL_ROLES, randomizer.CANONICAL_ROLES)
+        for mod_info in pkgutil.walk_packages(cursor_shuffle.__path__, cursor_shuffle.__name__ + "."):
+            mod = importlib.import_module(mod_info.name)
+            self.assertIsNotNone(mod)
+
+    def test_main_window_init_offscreen(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from cursor_shuffle import randomizer
+        from cursor_shuffle.platform_factory import reset_backend_for_testing
+        from cursor_shuffle.ui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            local_dir = tmp_path / "local"
+            roaming_dir = tmp_path / "roaming"
+            cfg_dir = roaming_dir / "cursor-shuffle"
+            cfg_file = cfg_dir / "settings.json"
+            reset_backend_for_testing()
+            try:
+                with (
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(local_dir), "APPDATA": str(roaming_dir)}),
+                    patch.object(randomizer, "WIN_CONFIG_DIR", cfg_dir),
+                    patch.object(randomizer, "WIN_CONFIG_FILE", cfg_file),
+                    patch.object(randomizer, "CONFIG_DIR", cfg_dir),
+                    patch.object(randomizer, "CONFIG_FILE", cfg_file),
+                ):
+                    w = MainWindow(start_hidden=True)
+                    try:
+                        self.assertIsNotNone(w)
+                    finally:
+                        w.close()
+                        app.processEvents()
+            finally:
+                reset_backend_for_testing()
 
 
 if __name__ == "__main__":

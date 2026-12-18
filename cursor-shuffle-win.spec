@@ -3,13 +3,11 @@
 
 from pathlib import Path
 
-# Get version from the package
-import sys
-sys.path.insert(0, str(Path(__file__).parent))
-from cursor_shuffle import APP_VERSION
+SPEC_DIR = Path(SPECPATH)
 
 APP_NAME = "Cursor_Shuffle"
 APP_ID = "io.github.tx207.cursor-shuffle"
+ICON_PATH = SPEC_DIR / 'data' / 'icons' / 'hicolor' / 'scalable' / 'apps' / f'{APP_ID}.ico'
 
 a = Analysis(
     ['main.py'],
@@ -22,6 +20,7 @@ a = Analysis(
         'PySide6.QtNetwork',
         'PySide6.QtSvg',
         'PySide6.QtWidgets',
+        'cursor_shuffle.windows.platform_backend',
         'winreg',
         'ctypes.wintypes',
     ],
@@ -78,20 +77,21 @@ exe = EXE(
     name='cursor-shuffle',
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    strip=False,
     upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
+    target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.ico' if Path('data/icons/hicolor/scalable/apps/io.github.tx207.cursor-shuffle.ico').exists() else None,
+    icon=str(ICON_PATH) if ICON_PATH.exists() else None,
 )
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    strip=True,
+    strip=False,
     upx=False,
     upx_exclude=[],
     name='cursor-shuffle',

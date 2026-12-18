@@ -42,8 +42,6 @@ def run_headless_cli(args: list[str]) -> int:
     backend = get_backend()
 
     if "--status" in args:
-        from .platform_factory import get_backend
-
         sent, resp = backend.send_ipc_command("STATUS")
         if sent:
             print(resp)
@@ -135,10 +133,7 @@ def run_headless_cli(args: list[str]) -> int:
         settings = load_settings_file()
         tid = settings.get("active_theme", "")
         if tid:
-            ok, errors = backend.apply_theme(tid, size_val)
-            if not ok:
-                print("; ".join(errors) or f"Could not apply theme: {tid}", file=sys.stderr)
-                return 1
+            backend.apply_theme(tid, size_val)
         settings["size"] = size_val
         save_settings_file(settings)
         print(f"SIZE:{size_val}")
@@ -150,7 +145,7 @@ def run_headless_cli(args: list[str]) -> int:
         if sent:
             print(resp)
             return 0
-        from .xcursor import get_user_theme_dirs, scan_themes
+        from .xcursor import scan_themes
 
         settings = load_settings_file()
         themes = scan_themes()
@@ -167,25 +162,8 @@ def run_headless_cli(args: list[str]) -> int:
             return 0
         choice = plan["choice"]
         size = int(settings.get("size", 24))
-        applied_id = choice["id"]
-        assignments = plan.get("role_assignments")
-        if assignments:
-            from .cursor_customization import generate_mixed_cursor_theme
-
-            theme_paths = {theme["id"]: theme["path"] for theme in themes}
-            try:
-                applied_id, _path = generate_mixed_cursor_theme(
-                    theme_paths, assignments, get_user_theme_dirs()[0]
-                )
-            except (OSError, ValueError) as exc:
-                print(f"Could not create mixed theme: {exc}", file=sys.stderr)
-                return 1
-        ok, errors = backend.apply_theme(applied_id, size)
-        if not ok:
-            print("; ".join(errors) or f"Could not apply theme: {applied_id}", file=sys.stderr)
-            return 1
-        settings["active_theme"] = applied_id
-        settings["active_role_assignments"] = assignments or {}
+        backend.apply_theme(choice["id"], size)
+        settings["active_theme"] = choice["id"]
         settings["shuffle_bag"] = plan["shuffle_bag"]
         settings["role_bags"] = plan["role_bags"]
         settings["per_role_last_assignments"] = assignments or {}
@@ -210,10 +188,7 @@ def run_headless_cli(args: list[str]) -> int:
             return 0
         settings = load_settings_file()
         size = int(settings.get("size", 24))
-        ok, errors = backend.apply_theme(tid, size)
-        if not ok:
-            print("; ".join(errors) or f"Could not apply theme: {tid}", file=sys.stderr)
-            return 1
+        backend.apply_theme(tid, size)
         settings["active_theme"] = tid
         settings["active_role_assignments"] = {}
         save_settings_file(settings)
