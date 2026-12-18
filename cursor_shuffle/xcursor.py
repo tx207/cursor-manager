@@ -15,6 +15,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from collections import OrderedDict
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
