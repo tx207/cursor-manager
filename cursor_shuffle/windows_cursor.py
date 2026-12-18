@@ -647,7 +647,7 @@ def build_windows_theme(
             win2xcur_exe = Path(win2xcur_path).expanduser() if win2xcur_path else find_win2xcur()
             if win2xcur_exe is None:
                 raise Win2xcurNotFoundError(
-                    ["$PATH (shutil.which)", *[str(path) for path in win2xcur_search_paths()]]
+                    ["$PATH (shutil.which)", *[path.as_posix() for path in win2xcur_search_paths()]]
                 )
             report(2, tr("win_import_using", path=win2xcur_exe))
 
