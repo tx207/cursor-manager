@@ -48,12 +48,18 @@ def _windows_theme_dir() -> Path:
 
 
 def get_system_theme_dirs() -> tuple[Path, ...]:
+    # Flatpak can be explicitly enabled in tests/build environments; its host
+    # icon mounts take precedence regardless of the interpreter host OS.
+    if IS_FLATPAK:
+        return FLATPAK_HOST_THEME_DIRS
     if sys.platform == "win32":
         return ()
-    return FLATPAK_HOST_THEME_DIRS if IS_FLATPAK else SYSTEM_THEME_DIRS
+    return SYSTEM_THEME_DIRS
 
 
 def get_user_theme_dirs() -> tuple[Path, ...]:
+    if IS_FLATPAK:
+        return (LOCAL_SHARE_THEMES,)
     if sys.platform == "win32":
         localappdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
         return (localappdata / "cursor-shuffle" / "themes",)

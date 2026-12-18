@@ -395,8 +395,13 @@ def find_win2xcur() -> Path | None:
     if (exe := shutil.which("win2xcur")):
         return Path(exe)
     for p in win2xcur_search_paths():
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
+        # Windows console-script entry points are commonly emitted as .cmd
+        # files; shutil.which handles these on PATH, but the explicit user-bin
+        # fallback must account for PATHEXT too.
+        candidates = (p.with_suffix(".cmd"), p.with_suffix(".exe"), p) if sys.platform == "win32" else (p,)
+        for candidate in candidates:
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+                return candidate
     return None
 
 
@@ -427,7 +432,7 @@ def validate_xcursor_header(path: Path) -> bool:
 def convert_with_win2xcur(src: Path, dest: Path, win2xcur_path: Path | None = None) -> None:
     exe = Path(win2xcur_path).expanduser() if win2xcur_path else find_win2xcur()
     if exe is None:
-        raise Win2xcurNotFoundError(["$PATH (shutil.which)", *[str(p) for p in win2xcur_search_paths()]])
+        raise Win2xcurNotFoundError(["$PATH (shutil.which)", *[p.as_posix() for p in win2xcur_search_paths()]])
 
     # win2xcur output goes to a directory; we want a specific output file.
     # Use a temp dir and then move the generated file.
