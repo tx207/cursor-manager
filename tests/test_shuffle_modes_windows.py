@@ -505,6 +505,20 @@ class TestConfigMigration(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), f"{APP_NAME} {APP_VERSION}")
 
+    def test_version_fast_path_without_stdout(self):
+        main_path = str(ROOT / "main.py")
+        script = (
+            "import runpy, sys; "
+            "sys.stdout = None; "
+            f"sys.argv = [{main_path!r}, '--version']; "
+            f"runpy.run_path({main_path!r}, run_name='__main__')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 class TestWindowsCursorImport(unittest.TestCase):
     def test_filename_mapping(self):

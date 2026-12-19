@@ -11,11 +11,11 @@ from pathlib import Path
 if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
     from cursor_shuffle import APP_NAME, APP_VERSION
 
-    # Windowed (console=False) frozen builds may expose no writable stdout;
-    # the version check must still exit 0 so packaging smoke tests pass.
+    # Windowed frozen builds can have no writable stdout.  The version smoke
+    # test still succeeds in that case; console builds retain normal output.
     try:
         print(f"{APP_NAME} {APP_VERSION}")
-    except Exception:
+    except (AttributeError, OSError, ValueError):
         pass
     sys.exit(0)
 
