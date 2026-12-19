@@ -126,7 +126,6 @@ from .windows_cursor import (
 )
 from .xcursor import (
     IS_FLATPAK,
-    LOCAL_SHARE_THEMES,
     USER_THEMES,
     get_cached_xcursor_images,
     get_thumbnail_if_cached,
@@ -3048,7 +3047,7 @@ class MainWindow(QMainWindow):
             sources[tid] = by_id_all[tid]
         try:
             mixed_id, _mixed_path = generate_mixed_cursor_theme(
-                sources, assignments, LOCAL_SHARE_THEMES, display_label="Pinned",
+                sources, assignments, USER_THEMES, display_label="Pinned",
             )
         except (OSError, ValueError) as exc:
             self.show_toast(str(exc), kind="error")
@@ -3477,7 +3476,7 @@ class MainWindow(QMainWindow):
             custom_id, _custom_path = generate_custom_cursor_theme(
                 Path(t["path"]),
                 mappings,
-                LOCAL_SHARE_THEMES,
+                USER_THEMES,
                 CONFIG_DIR / "cursor-originals",
             )
             self._apply_by_id(
@@ -3548,7 +3547,7 @@ class MainWindow(QMainWindow):
             sources = {tid: by_id[tid] for tid in set(assignments.values()) if tid in by_id}
             try:
                 mixed_id, _mixed_path = generate_mixed_cursor_theme(
-                    sources, assignments, LOCAL_SHARE_THEMES, display_label="Mixed",
+                    sources, assignments, USER_THEMES, display_label="Mixed",
                 )
             except (OSError, ValueError) as exc:
                 self.save_settings()

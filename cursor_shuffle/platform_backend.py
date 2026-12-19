@@ -20,7 +20,13 @@ from PySide6.QtWidgets import QSystemTrayIcon
 from . import APP_ID, APP_NAME
 from .gnome_cursor_theme import ensure_scalable_cursor_theme
 from .i18n import tr
-from .xcursor import IS_FLATPAK, LOCAL_SHARE_THEMES, get_user_theme_dirs, scan_themes
+from .xcursor import (
+    IS_FLATPAK,
+    LOCAL_SHARE_THEMES,
+    XDG_DATA_HOME as USER_XDG_DATA_HOME,
+    get_user_theme_dirs,
+    scan_themes,
+)
 
 
 class LinuxBackend:
@@ -29,7 +35,7 @@ class LinuxBackend:
     IPC_SERVER_NAME = f"cursor-shuffle-{getpass.getuser()}"
     HOME = Path.home()
     XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
-    XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
+    XDG_DATA_HOME = USER_XDG_DATA_HOME
     AUTOSTART_FILE = XDG_CONFIG_HOME / "autostart" / f"{APP_ID}.desktop"
     USER_APP_DESKTOP = XDG_DATA_HOME / "applications" / f"{APP_ID}.desktop"
 

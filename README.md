@@ -71,9 +71,11 @@ Windows  %APPDATA%\cursor-shuffle\              settings.json, backups
          %LOCALAPPDATA%\cursor-shuffle\themes\  imported cursor themes
          %LOCALAPPDATA%\cursor-shuffle\cache\   cache files
 Linux    ~/.config/cursor-shuffle/              settings.json, cursor-originals/
-         ~/.local/share/icons/<Theme>/          user Xcursor themes
+         ${XDG_DATA_HOME:-~/.local/share}/icons/<Theme>/  user Xcursor themes
          ~/.cache/cursor-shuffle/               cache
 ```
+
+On Flatpak, cursor themes use the app's private `XDG_DATA_HOME/icons/` directory.
 
 ---
 

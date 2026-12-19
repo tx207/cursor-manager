@@ -49,6 +49,7 @@ jobs:
           .venv\Scripts\pip.exe install -r requirements.txt pyinstaller pillow
 
       - name: Select and inject package version
+        id: version
         shell: pwsh
         env:
           REQUESTED_VERSION: ${{ inputs.version || github.ref_name }}
@@ -59,6 +60,7 @@ jobs:
             exit 1
           }
           echo "BUILD_VERSION=$version" >> $env:GITHUB_ENV
+          echo "build_version=$version" >> $env:GITHUB_OUTPUT
           $env:BUILD_VERSION = $version
           @'
           from pathlib import Path
@@ -125,7 +127,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Cursor_Shuffle_Windows_${{ matrix.arch }}_${{ env.BUILD_VERSION }}
+          name: Cursor_Shuffle_Windows_${{ matrix.arch }}_${{ steps.version.outputs.build_version }}
           path: |
             dist/Cursor_Shuffle_Setup_*.exe
             dist/Cursor_Shuffle_Portable_*.zip

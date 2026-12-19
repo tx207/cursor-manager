@@ -40,6 +40,8 @@ from cursor_shuffle.randomizer import (
     save_settings_file,
 )
 from cursor_shuffle.xcursor import (
+    _resolve_xdg_data_home,
+    _windows_theme_dir,
     extract_preview_frames,
     get_system_theme_dirs,
     get_user_theme_dirs,
@@ -47,6 +49,7 @@ from cursor_shuffle.xcursor import (
     parse_xcursor,
     resolve_theme_inheritance_chain,
     scan_themes,
+    USER_THEMES,
     validate_internal_symlinks,
 )
 from cursor_shuffle.archive_safe import extract_themes_safely, export_theme_zip
@@ -265,6 +268,38 @@ class TestCursorShuffle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_internal_symlinks(theme_link)
 
+    def test_xdg_data_home_respects_absolute_override_and_defaults(self) -> None:
+        home = Path("/home/alice")
+        self.assertEqual(
+            _resolve_xdg_data_home(home, "/mnt/data", False),
+            Path("/mnt/data"),
+        )
+        self.assertEqual(
+            _resolve_xdg_data_home(home, "relative/data", False),
+            home / ".local" / "share",
+        )
+        self.assertEqual(
+            _resolve_xdg_data_home(home, None, False),
+            home / ".local" / "share",
+        )
+        self.assertEqual(
+            _resolve_xdg_data_home(home, None, True),
+            home / ".var" / "app" / "io.github.tx207.cursor-shuffle" / "data",
+        )
+
+    def test_windows_theme_root_uses_local_app_data(self) -> None:
+        with (
+            patch.dict(os.environ, {"LOCALAPPDATA": "C:/Users/Alice/AppData/Local"}),
+            patch("cursor_shuffle.xcursor.IS_FLATPAK", False),
+            patch("cursor_shuffle.xcursor.sys.platform", "win32"),
+        ):
+            expected = Path("C:/Users/Alice/AppData/Local/cursor-shuffle/themes")
+            self.assertEqual(_windows_theme_dir(), expected)
+            self.assertEqual(get_user_theme_dirs(), (expected,))
+
+    def test_user_theme_write_root_matches_first_discovery_root(self) -> None:
+        self.assertEqual(USER_THEMES, get_user_theme_dirs()[0])
+
     def test_flatpak_theme_dirs_only_include_host_icons(self) -> None:
         with patch("cursor_shuffle.xcursor.IS_FLATPAK", True):
             self.assertEqual(
@@ -289,7 +324,8 @@ class TestCursorShuffle(unittest.TestCase):
                 themes = scan_themes()
 
             self.assertEqual([theme["id"] for theme in themes], ["Demo"])
-            self.assertEqual(Path(themes[0]["path"]), theme)
+            self.assertEqual(themes[0]["path"], str(theme))
+            self.assertIsInstance(themes[0]["path"], str)
 
     def test_archive_extraction_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

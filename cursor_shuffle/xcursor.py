@@ -10,25 +10,45 @@ from __future__ import annotations
 
 import os
 import struct
-import threading
-import subprocess
 import sys
-from functools import lru_cache
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
-from collections import OrderedDict
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
 
+from . import APP_ID
 from .i18n import tr
 from .randomizer import CANONICAL_ROLES
 
-IS_FLATPAK = os.environ.get("FLATPAK_ID") is not None
+IS_FLATPAK = bool(os.environ.get("FLATPAK_ID")) or Path("/.flatpak-info").is_file()
 SYSTEM_THEME_DIRS = (Path("/usr/share/icons"), Path("/usr/local/share/icons"))
 FLATPAK_HOST_THEME_DIRS = (Path("/run/host/share/icons"), Path("/run/host/user-share/icons"))
-LOCAL_SHARE_THEMES = Path.home() / ".local" / "share" / "icons"
-USER_THEMES = LOCAL_SHARE_THEMES  # Backwards-compatible public alias.
+
+
+def _resolve_xdg_data_home(home: Path, xdg_data_home: str | None, is_flatpak: bool) -> Path:
+    """Resolve the per-user XDG data root, including Flatpak's app-private default."""
+    if xdg_data_home:
+        configured = Path(xdg_data_home)
+        if configured.is_absolute():
+            return configured
+    if is_flatpak:
+        return home / ".var" / "app" / APP_ID / "data"
+    return home / ".local" / "share"
+
+
+def _windows_theme_dir() -> Path:
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    return local_app_data / "cursor-shuffle" / "themes"
+
+
+XDG_DATA_HOME = _resolve_xdg_data_home(
+    Path.home(), os.environ.get("XDG_DATA_HOME"), IS_FLATPAK,
+)
+LOCAL_SHARE_THEMES = XDG_DATA_HOME / "icons"
+USER_THEMES = _windows_theme_dir() if sys.platform == "win32" else LOCAL_SHARE_THEMES
 LEGACY_USER_THEMES = Path.home() / ".icons"
 
 CursorFrame = tuple[QImage, int, int, int]
@@ -41,11 +61,6 @@ _ROLE_ALIASES = {
 }
 _THUMBNAILS: OrderedDict[tuple[str, int], tuple[tuple[int, int], QIcon]] = OrderedDict()
 _THUMBNAIL_CACHE_SIZE = 128
-
-
-def _windows_theme_dir() -> Path:
-    local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return local_app_data / "cursor-shuffle" / "themes"
 
 
 def get_system_theme_dirs() -> tuple[Path, ...]:
@@ -62,8 +77,7 @@ def get_user_theme_dirs() -> tuple[Path, ...]:
     if IS_FLATPAK:
         return (LOCAL_SHARE_THEMES,)
     if sys.platform == "win32":
-        localappdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-        return (localappdata / "cursor-shuffle" / "themes",)
+        return (_windows_theme_dir(),)
     dirs = [LOCAL_SHARE_THEMES]
     if LEGACY_USER_THEMES.is_dir():
         dirs.append(LEGACY_USER_THEMES)
@@ -201,7 +215,9 @@ def load_theme_info(theme_dir: Path) -> dict[str, Any] | None:
         "id": theme_dir.name,
         "name": values.get("name", theme_dir.name),
         "comment": values.get("comment", ""),
-        "path": theme_dir,
+        # Keep the public theme record path string-compatible with the release
+        # implementation and Qt APIs such as QUrl.fromLocalFile().
+        "path": str(theme_dir),
         "cursors_dir": cursors_dir,
         "inherits": values.get("inherits", ""),
         "example": values.get("example", ""),

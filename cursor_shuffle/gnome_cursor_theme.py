@@ -10,9 +10,9 @@ from pathlib import Path
 
 from .randomizer import CANONICAL_ROLES
 from .windows_cursor import SYMLINK_ALIASES
-from .xcursor import extract_preview_frames, image_to_png_bytes, load_theme_info
+from .xcursor import LOCAL_SHARE_THEMES, extract_preview_frames, image_to_png_bytes, load_theme_info
 
-SCALABLE_THEME_DIR = Path.home() / ".local" / "share" / "icons" / "cursor-shuffle-scalable"
+SCALABLE_THEME_DIR = LOCAL_SHARE_THEMES / "cursor-shuffle-scalable"
 
 
 def _generate_svg_cursor(png_data: bytes, size: int, xhot: int, yhot: int) -> str:
