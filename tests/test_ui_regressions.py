@@ -5,10 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from cursor_shuffle.i18n import Translator
@@ -46,6 +46,26 @@ class UiRegressionTests(unittest.TestCase):
         MainWindow._on_tray_activated(visible, QSystemTrayIcon.ActivationReason.MiddleClick)
         visible.hide.assert_called_once_with()
         visible._restore_from_tray.assert_not_called()
+
+    def test_tray_icon_converts_xcursor_image_to_pixmap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cursor = Path(tmp) / "Demo" / "cursors" / "left_ptr"
+            cursor.parent.mkdir(parents=True)
+            cursor.write_bytes(b"synthetic cursor placeholder")
+
+            image = QImage(32, 32, QImage.Format.Format_ARGB32)
+            image.fill(Qt.GlobalColor.white)
+            window_stub = SimpleNamespace(current_id="Demo")
+            frame = (image, 0, 0, 0)
+            with (
+                patch("cursor_shuffle.ui.get_user_theme_dirs", return_value=(Path(tmp),)),
+                patch("cursor_shuffle.ui.get_system_theme_dirs", return_value=()),
+                patch("cursor_shuffle.ui.parse_xcursor", return_value=[frame]),
+            ):
+                icon = MainWindow._build_tray_icon(window_stub)
+
+        self.assertIsInstance(icon, QIcon)
+        self.assertFalse(icon.isNull())
 
     def test_preview_animation_lifecycle(self) -> None:
         preview = CursorPreviewWidget(Translator("en"), inherit_enabled=False)

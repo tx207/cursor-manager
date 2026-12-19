@@ -11,12 +11,14 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
 
 from cursor_shuffle import APP_VERSION
+from cursor_shuffle.app import run_headless_cli
 from cursor_shuffle.archive_safe import export_theme_zip, extract_themes_safely
 from cursor_shuffle.distro_info import distro_setup_key
 from cursor_shuffle.randomizer import (
@@ -42,6 +44,16 @@ def _symlink(target, link) -> None:
         os.symlink(target, link)
     except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
         raise unittest.SkipTest(f"symlinks unavailable: {exc}")
+
+
+class HeadlessCliTests(unittest.TestCase):
+    def test_list_triggers_does_not_construct_platform_backend(self) -> None:
+        output = io.StringIO()
+        with patch("cursor_shuffle.app.get_backend", side_effect=AssertionError("backend should stay lazy")):
+            with redirect_stdout(output):
+                result = run_headless_cli(["--list-triggers"])
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue().strip(), "timer,clicks,startup,schedule,per_role,idle")
 
 
 class ScheduleTests(unittest.TestCase):

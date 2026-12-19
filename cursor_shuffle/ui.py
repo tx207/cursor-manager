@@ -3098,7 +3098,7 @@ class MainWindow(QMainWindow):
                 if cfile.is_file():
                     frames = parse_xcursor(cfile, 32)
                     if frames:
-                        return QIcon(frames[0][0])
+                        return QIcon(QPixmap.fromImage(frames[0][0]))
 
         pix = QPixmap(32, 32)
         pix.fill(Qt.GlobalColor.transparent)

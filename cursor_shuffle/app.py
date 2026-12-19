@@ -34,9 +34,13 @@ def run_headless_cli(args: list[str]) -> int:
     ``--set-mode <legacy-mode-id>`` (compat shim), ``--background`` (GUI only).
     Returns -1 when the arguments mean "start the GUI".
     """
-    # Fast path: no Qt import at all for --version.
+    # Fast paths that do not need a platform backend or Qt.
     if "--version" in args or "-v" in args:
         print(f"{APP_NAME} {APP_VERSION}")
+        return 0
+
+    if "--list-triggers" in args:
+        print(",".join(TRIGGER_IDS))
         return 0
 
     backend = get_backend()
@@ -60,10 +64,6 @@ def run_headless_cli(args: list[str]) -> int:
             "clicks_per_shuffle": int(settings.get("clicks_per_shuffle", 5) or 5),
         }
         print(json.dumps(out, ensure_ascii=False))
-        return 0
-
-    if "--list-triggers" in args:
-        print(",".join(TRIGGER_IDS))
         return 0
 
     if "--set-triggers" in args:
