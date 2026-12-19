@@ -300,10 +300,12 @@ class TestCursorShuffle(unittest.TestCase):
             self.assertTrue(themes[0]["user"])
 
     def test_xdg_data_home_respects_absolute_override_and_defaults(self) -> None:
-        home = Path("/home/alice")
+        # Use native absolute paths: a leading slash alone lacks a drive on Windows.
+        home = Path.cwd() / "test-home"
+        override = Path.cwd() / "test-data"
         self.assertEqual(
-            _resolve_xdg_data_home(home, "/mnt/data", False),
-            Path("/mnt/data"),
+            _resolve_xdg_data_home(home, str(override), False),
+            override,
         )
         self.assertEqual(
             _resolve_xdg_data_home(home, "relative/data", False),

@@ -10,9 +10,11 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-brightgreen?style=flat-square&logo=linux)](https://github.com/tx207/cursor-shuffle)
 [![PySide6](https://img.shields.io/badge/PySide6-Qt6-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
 
-![Cursor Shuffle main window](assets/screenshot-main.png)
+![Cursor Shuffle main window with separately downloaded BLZ cursor themes](assets/show_case.gif)
 
-*Main window — theme library, live cursor previews and the main actions.*
+*Demo — theme library, live cursor previews and the main actions.*
+
+**Themes shown are not bundled.** To use the BLZ cursors shown here, download a pack from [BLZ’s Ko-fi Shop](https://ko-fi.com/blz_404/shop), then choose **Import cursor ZIP…** in the library.
 
 </div>
 
@@ -62,7 +64,7 @@ py -m venv .venv
 .venv\Scripts\python.exe main.py
 ```
 
-> **No bundled cursor packs** — on first launch use **Import ▸ Download BLZ cursor packs…** to add sets from the official BLZ channels, or import Windows `.cur`/`.ani` packs.
+> **No bundled cursor packs** — on first launch use **Download BLZ cursor packs…** in the library to add sets from the official BLZ channels, or import Windows `.cur`/`.ani` packs.
 
 **Data locations**
 
@@ -81,7 +83,7 @@ On Flatpak, cursor themes use the app's private `XDG_DATA_HOME/icons/` directory
 
 ## 📥 BLZ Cursor Packs — Where to Download
 
-The app ships **without themes**. Download cursor sets from the creator channels below, then use **Import** in the app. **Windows imports `.cur`/`.ani` natively; Linux converts them to Xcursor through `win2xcur`.**
+The app ships **without themes**. Use **Quick add cursor themes → BLZ · Ko-fi** in the library to browse BLZ’s shop, then use **Import cursor ZIP…** to add the downloaded Windows cursor pack. For other formats, use the **Import** menu. **Windows imports `.cur`/`.ani` natively; Linux converts them to Xcursor through `win2xcur`.**
 
 [![Support BLZ on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20BLZ-FF5E5B?logo=kofi&style=for-the-badge)](https://ko-fi.com/blz_404)
 [![Browse BLZ's Ko-fi Shop](https://img.shields.io/badge/Ko--fi%20Shop-Cursor%20Packs-FF5E5B?logo=kofi&style=for-the-badge)](https://ko-fi.com/blz_404/shop)
@@ -140,13 +142,13 @@ In **Automation ▸ Pin a fixed cursor per role**, choose one pack for each of t
 
 ## 🪟 Windows Cursor Import — No Manual Conversion
 
-1. **Import ▸ Windows cursor (.zip of .cur/.ani)** or **… (folder of .cur/.ani)**
-2. Choose your Windows cursor pack (folder or ZIP — may contain `install.inf`)
+1. Open **Import** and look under **Windows cursors (.cur / .ani)**.
+2. Choose a ZIP pack, a folder (either can contain `install.inf`), or a single `.cur` / `.ani` file.
 3. Roles are read from `install.inf` (or inferred from filenames like `Arrow.cur`, `Wait.ani`, `Hand.cur`) and installed to the Windows Registry (`HKCU\Control Panel\Cursors`).
 
 - **Windows:** no `win2xcur` needed — `.cur`/`.ani` paths are written directly to the Registry; Windows handles DPI scaling.
 - **Linux:** CUR/ANI files are converted with `win2xcur`, with setup guidance if it is missing.
-- **Backups:** ZIP backup/restore preserves stored formats; it does not convert backups between Windows and Linux.
+- **Backups:** Use the separate **Backup** menu to create or restore a ZIP. It preserves stored formats; it does not convert backups between Windows and Linux.
 
 ---
 

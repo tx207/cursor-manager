@@ -12,7 +12,8 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPixmap
@@ -1063,6 +1064,31 @@ class TestMixedThemeAndCursorFix(unittest.TestCase):
 
 
 
+class TestWindowsImportUI(unittest.TestCase):
+    def test_single_cursor_picker_routes_to_windows_import(self):
+        window = Mock()
+        window.tr_key.side_effect = Translator("en").tr
+        path = Path("Arrow.cur")
+        with patch.object(ui_module.QFileDialog, "getOpenFileName", return_value=(str(path), "")) as picker:
+            ui_module.MainWindow.import_windows_pack(window, kind="file")
+        self.assertIn("*.cur *.ani", picker.call_args.args[3])
+        window._import_windows_from_path.assert_called_once_with(path)
+
+    def test_native_windows_does_not_request_win2xcur(self):
+        window = Mock()
+        window.tr_key.side_effect = Translator("en").tr
+        path = Path("cursor-pack.zip")
+        with patch.object(ui_module, "sys", SimpleNamespace(platform="win32")), patch.object(
+            ui_module, "build_windows_theme"
+        ) as build:
+            ui_module.MainWindow._import_windows_from_path(window, path)
+            worker = window._run_background_with_progress.call_args.args[1]
+            progress = Mock()
+            worker(progress)
+        window.ensure_win2xcur.assert_not_called()
+        build.assert_called_once_with(path, ui_module.USER_THEMES, progress=progress, win2xcur_path=None)
+
+
 class TestBlzGuideAndVersion(unittest.TestCase):
     def test_version_matches_package_metadata(self):
         import re
@@ -1074,13 +1100,14 @@ class TestBlzGuideAndVersion(unittest.TestCase):
     def test_blz_guide_defaults_to_unseen(self):
         self.assertFalse(default_settings()["blz_guide_seen"])
 
-    def test_blz_links_official_first_then_third_party(self):
+    def test_blz_links_include_kofi_shop(self):
         urls = [url for _key, url in BLZ_DOWNLOAD_LINKS]
         self.assertEqual(
             urls,
             [
                 "https://x.com/BLZ_pixel",
                 "https://www.pixiv.net/users/5180178",
+                "https://ko-fi.com/blz_404/shop",
                 "https://ko-fi.com/blz_404",
                 "https://vsthemes.org/en/user/BLZ/",
             ],
@@ -1113,6 +1140,7 @@ class TestBlzGuideAndVersion(unittest.TestCase):
         self.assertNotIn("blz_guide", dialog.windowTitle())  # translated, not a raw key
         buttons = dialog.findChildren(QPushButton)
         # one Open button per link + the close button
+        self.assertTrue(any(btn.objectName() == "primaryBtn" and "Ko-fi" in btn.text() for btn in buttons))
         self.assertGreaterEqual(len(buttons), len(BLZ_DOWNLOAD_LINKS) + 1)
         dialog.close()
         dialog.deleteLater()

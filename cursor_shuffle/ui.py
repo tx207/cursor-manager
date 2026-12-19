@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -742,23 +743,24 @@ class ThemeLibraryList(QListWidget):
         super().mouseReleaseEvent(event)
 
 
-# BLZ cursor-pack download sources shown by the first-run guide. The first
-# two are BLZ's official channels; the last two are third-party aggregators
-# (kept clearly labelled as such, for reference only).
+# Original channels, followed by direct support and community re-uploads.
+BLZ_KOFI_SHOP_URL = "https://ko-fi.com/blz_404/shop"
 BLZ_DOWNLOAD_LINKS: tuple[tuple[str, str], ...] = (
     ("blz_link_x", "https://x.com/BLZ_pixel"),
     ("blz_link_pixiv", "https://www.pixiv.net/users/5180178"),
+    ("blz_link_kofi_shop", BLZ_KOFI_SHOP_URL),
     ("blz_link_kofi", "https://ko-fi.com/blz_404"),
     ("blz_link_vsthemes", "https://vsthemes.org/en/user/BLZ/"),
 )
 BLZ_OFFICIAL_LINK_KEYS = frozenset({"blz_link_x", "blz_link_pixiv"})
+BLZ_KOFI_LINK_KEYS = frozenset({"blz_link_kofi_shop", "blz_link_kofi"})
 
 
 class BlzGuideDialog(QDialog):
     """First-run guide: where to download BLZ cursor packs + how to import.
 
     Shown once on first launch (the owner persists ``blz_guide_seen`` when
-    it closes) and re-openable any time from the Import menu / tray.
+    it closes) and re-openable any time from the library / tray.
     """
 
     def __init__(self, parent=None, i18n=None):
@@ -792,19 +794,23 @@ class BlzGuideDialog(QDialog):
             text_col.addWidget(desc_lbl)
             row.addLayout(text_col, 1)
             btn_open = QPushButton(self._tr("blz_guide_open"))
-            btn_open.setStyleSheet("padding: 5px 12px; font-size: 12px;")
+            if name_key in BLZ_KOFI_LINK_KEYS:
+                btn_open.setText(self._tr(f"{name_key}_button"))
+                btn_open.setObjectName("primaryBtn" if name_key == "blz_link_kofi_shop" else "accentGhostBtn")
+            btn_open.setToolTip(url)
             btn_open.clicked.connect(lambda _checked=False, u=url: QDesktopServices.openUrl(QUrl(u)))
             row.addWidget(btn_open)
             layout.addLayout(row)
 
-        _section("blz_section_official")
-        for name_key, url in BLZ_DOWNLOAD_LINKS:
-            if name_key in BLZ_OFFICIAL_LINK_KEYS:
-                _link_row(name_key, url)
-        _section("blz_section_third_party")
-        for name_key, url in BLZ_DOWNLOAD_LINKS:
-            if name_key not in BLZ_OFFICIAL_LINK_KEYS:
-                _link_row(name_key, url)
+        for section, keys in (
+            ("blz_section_kofi", BLZ_KOFI_LINK_KEYS),
+            ("blz_section_official", BLZ_OFFICIAL_LINK_KEYS),
+            ("blz_section_third_party", {"blz_link_vsthemes"}),
+        ):
+            _section(section)
+            for name_key, url in BLZ_DOWNLOAD_LINKS:
+                if name_key in keys:
+                    _link_row(name_key, url)
 
         howto = QLabel(self._tr("blz_howto"))
         howto.setWordWrap(True)
@@ -2161,6 +2167,25 @@ class MainWindow(QMainWindow):
         lib_heading = _make_section_title(self._t("library_heading", "Theme Library"))
         left.addWidget(lib_heading)
 
+        quick_add = _make_card()
+        quick_add_layout = QVBoxLayout(quick_add)
+        quick_add_layout.setContentsMargins(10, 8, 10, 10)
+        quick_add_layout.setSpacing(6)
+        quick_add_layout.addWidget(_make_section_title(self.tr_key("library_quick_add")))
+        quick_actions = QHBoxLayout()
+        quick_actions.setSpacing(8)
+        btn_kofi = QPushButton(self.tr_key("library_quick_kofi"))
+        btn_kofi.setObjectName("primaryBtn")
+        btn_kofi.setToolTip(BLZ_KOFI_SHOP_URL)
+        btn_kofi.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(BLZ_KOFI_SHOP_URL)))
+        btn_zip = QPushButton(self.tr_key("library_quick_zip"))
+        btn_zip.setToolTip(self.tr_key("act_import_windows_zip"))
+        btn_zip.clicked.connect(lambda: self.import_windows_pack(kind="zip"))
+        quick_actions.addWidget(btn_kofi, 1)
+        quick_actions.addWidget(btn_zip, 1)
+        quick_add_layout.addLayout(quick_actions)
+        left.addWidget(quick_add)
+
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
         self.search = QLineEdit()
@@ -2196,35 +2221,26 @@ class MainWindow(QMainWindow):
         btn_import = QPushButton(f"+ {self.tr_key('btn_import')}")
         btn_import.setObjectName("accentGhostBtn")
         import_menu = QMenu(btn_import)
-        act_import_archive = QAction(self.tr_key("act_import_archive"), self)
-        act_import_archive.triggered.connect(self.import_pack_archive)
-        act_import_folder = QAction(self.tr_key("act_import_folder"), self)
-        act_import_folder.triggered.connect(self.import_pack_folder)
-        act_import_windows_zip = QAction(self.tr_key("act_import_windows_zip"), self)
-        act_import_windows_zip.triggered.connect(
-            lambda _checked=False: self.import_windows_pack(kind="zip")
-        )
-        act_import_windows_folder = QAction(self.tr_key("act_import_windows_folder"), self)
-        act_import_windows_folder.triggered.connect(
-            lambda _checked=False: self.import_windows_pack(kind="folder")
-        )
-        import_menu.addAction(act_import_archive)
-        import_menu.addAction(act_import_folder)
-        import_menu.addSeparator()
-        import_menu.addAction(act_import_windows_zip)
-        import_menu.addAction(act_import_windows_folder)
-        import_menu.addSeparator()
-        act_backup_create = QAction(self.tr_key("act_backup_create"), self)
-        act_backup_create.triggered.connect(self.create_backup_archive)
-        act_backup_restore = QAction(self.tr_key("act_backup_restore"), self)
-        act_backup_restore.triggered.connect(self.restore_backup_archive)
-        import_menu.addAction(act_backup_create)
-        import_menu.addAction(act_backup_restore)
-        import_menu.addSeparator()
-        act_blz_guide = QAction(self.tr_key("blz_guide_menu"), self)
-        act_blz_guide.triggered.connect(lambda _checked=False: self.show_blz_guide())
-        import_menu.addAction(act_blz_guide)
+        if sys.platform != "win32":
+            import_menu.addSection(self.tr_key("import_section_xcursor"))
+            import_menu.addAction(self.tr_key("act_import_archive"), self.import_pack_archive)
+            import_menu.addAction(self.tr_key("act_import_folder"), self.import_pack_folder)
+        import_menu.addSection(self.tr_key("import_section_windows"))
+        for kind in ("zip", "folder", "file"):
+            import_menu.addAction(
+                self.tr_key(f"act_import_windows_{kind}"),
+                lambda _checked=False, source_kind=kind: self.import_windows_pack(kind=source_kind),
+            )
         btn_import.setMenu(import_menu)
+
+        btn_backup = QPushButton(self.tr_key("btn_backup"))
+        backup_menu = QMenu(btn_backup)
+        backup_menu.addAction(self.tr_key("act_backup_create"), self.create_backup_archive)
+        backup_menu.addAction(self.tr_key("act_backup_restore"), self.restore_backup_archive)
+        btn_backup.setMenu(backup_menu)
+
+        btn_blz = QPushButton(self.tr_key("blz_guide_menu"))
+        btn_blz.clicked.connect(lambda _checked=False: self.show_blz_guide())
 
         btn_refresh = QPushButton(self.tr_key("btn_refresh"))
         btn_refresh.clicked.connect(self.refresh)
@@ -2243,6 +2259,12 @@ class MainWindow(QMainWindow):
         row1.addWidget(btn_refresh, 1)
         row1.addWidget(btn_pool, 1)
         left.addLayout(row1)
+
+        resources_row = QHBoxLayout()
+        resources_row.setSpacing(8)
+        resources_row.addWidget(btn_blz, 2)
+        resources_row.addWidget(btn_backup, 1)
+        left.addLayout(resources_row)
 
         home_layout.addWidget(sidebar)
 
@@ -3403,9 +3425,10 @@ class MainWindow(QMainWindow):
         apply_line = self.tr_key(
             "how_works_apply_dconf" if IS_FLATPAK else "how_works_apply"
         )
-        import_line = self.tr_key(
-            "how_works_import_flatpak" if IS_FLATPAK else "how_works_import"
-        )
+        if sys.platform == "win32":
+            import_line = self.tr_key("how_works_import_windows")
+        else:
+            import_line = self.tr_key("how_works_import_flatpak" if IS_FLATPAK else "how_works_import")
         QMessageBox.information(
             self,
             self.tr_key("how_it_works_btn"),
@@ -3725,9 +3748,9 @@ class MainWindow(QMainWindow):
     def import_pack_archive(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select ZIP/TAR pack",
+            self.tr_key("act_import_archive"),
             "",
-            "Archive (*.zip *.tar *.tar.gz *.tgz *.tar.xz *.tar.bz2);;Windows ZIP (*.zip);;All files (*)",
+            "Archive (*.zip *.tar *.tar.gz *.tgz *.tar.xz *.tar.bz2)",
         )
         if not path:
             return
@@ -3736,16 +3759,7 @@ class MainWindow(QMainWindow):
 
         def _work(progress):
             progress(5, self.tr_key("import_progress_reading"))
-            try:
-                candidates = extract_themes_safely(archive_path, staging)
-            except ValueError:
-                # Not an Xcursor archive — maybe a Windows .cur/.ani ZIP.
-                if archive_path.suffix.lower() == ".zip":
-                    result = build_windows_theme(
-                        archive_path, USER_THEMES, progress=progress
-                    )
-                    return [result.theme_id]
-                raise
+            candidates = extract_themes_safely(archive_path, staging)
             progress(15, self.tr_key("import_progress_extracting"))
             return self._install_theme_dirs(candidates, interactive=False, progress=progress)
 
@@ -3770,7 +3784,7 @@ class MainWindow(QMainWindow):
         )
 
     def import_pack_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select cursor theme folder")
+        folder = QFileDialog.getExistingDirectory(self, self.tr_key("act_import_folder"))
         if not folder:
             return
         fp = Path(folder)
@@ -3783,14 +3797,6 @@ class MainWindow(QMainWindow):
                     candidates.append(child)
 
         if not candidates:
-            # No Xcursor theme here — treat it as a Windows .cur/.ani folder.
-            has_windows = any(
-                child.is_file() and child.suffix.lower() in (".cur", ".ani")
-                for child in fp.iterdir()
-            )
-            if has_windows:
-                self._import_windows_from_path(fp)
-                return
             QMessageBox.warning(self, APP_NAME, self.tr_key("no_themes_found"))
             return
 
@@ -3808,31 +3814,17 @@ class MainWindow(QMainWindow):
         )
 
     def import_windows_pack(self, kind: str = "zip") -> None:
-        """Import a Windows cursor pack: ZIP archive or folder of .cur/.ani."""
-        win2xcur_path = self.ensure_win2xcur()
-        if win2xcur_path is None:
-            return  # setup guide shown; user can re-open Import after installing
+        """Pick a Windows cursor ZIP, folder, or individual CUR/ANI file."""
+        title = self.tr_key(f"act_import_windows_{kind}")
         if kind == "folder":
             chosen = QFileDialog.getExistingDirectory(
-                self,
-                self.tr_key("act_import_windows_folder"),
-                "",
-                QFileDialog.Option.ShowDirsOnly,
+                self, title, "", QFileDialog.Option.ShowDirsOnly,
             )
-            if not chosen:
-                return
-            source = Path(chosen)
         else:
-            chosen, _filter = QFileDialog.getOpenFileName(
-                self,
-                self.tr_key("act_import_windows_zip"),
-                "",
-                "Windows cursor ZIP (*.zip);;All files (*)",
-            )
-            if not chosen:
-                return
-            source = Path(chosen)
-        self._import_windows_from_path(source, win2xcur_path=win2xcur_path)
+            filter_key = "import_windows_file_filter" if kind == "file" else "import_windows_zip_filter"
+            chosen, _filter = QFileDialog.getOpenFileName(self, title, "", self.tr_key(filter_key))
+        if chosen:
+            self._import_windows_from_path(Path(chosen))
 
     def show_blz_guide(self) -> None:
         """Show the BLZ download guide (non-modal); closing it marks it seen."""
@@ -3860,9 +3852,7 @@ class MainWindow(QMainWindow):
     def ensure_win2xcur(self) -> Path | None:
         """Return win2xcur path, or show the setup guide and return its result.
 
-        Called as soon as the user asks for a Windows-cursor import, so a
-        machine without win2xcur gets the friendly in-app guide immediately
-        instead of a failed conversion after picking a file.
+        Called before converting a selected Windows pack on Linux.
         """
         found = find_win2xcur()
         if found is not None:
@@ -3883,9 +3873,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, APP_NAME, message)
 
     def _import_windows_from_path(self, source: Path, win2xcur_path: Path | None = None) -> None:
-        win2xcur_exe = win2xcur_path or self.ensure_win2xcur()
-        if win2xcur_exe is None:
-            return
+        win2xcur_exe = win2xcur_path
+        if sys.platform != "win32" and win2xcur_exe is None:
+            win2xcur_exe = self.ensure_win2xcur()
+            if win2xcur_exe is None:
+                return
 
         def _work(progress):
             return build_windows_theme(
