@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import struct
+import threading
 import subprocess
 import sys
 from functools import lru_cache
@@ -400,3 +401,41 @@ def prime_thumbnail_cache(theme_dir: Path, preferred_size: int = 24) -> bool:
     while len(_THUMBNAILS) > _THUMBNAIL_CACHE_SIZE:
         _THUMBNAILS.popitem(last=False)
     return True
+
+
+# --- LRU frame cache used by the release-UI previews ---
+_CACHE_LOCK = threading.Lock()
+_THUMBNAIL_CACHE: dict[tuple[str, int, int], QIcon] = {}
+_THUMBNAIL_IMAGE_CACHE: OrderedDict[tuple[str, int, int], QImage] = OrderedDict()
+_FRAME_CACHE: OrderedDict[str, list[tuple[QImage, int, int, int]]] = OrderedDict()
+_THUMBNAIL_LIMIT = 256
+_FRAME_CACHE_LIMIT = 384
+
+
+def _image_frame_key(cursor_path: Path, preferred_size: int) -> str | None:
+    try:
+        st = cursor_path.stat()
+    except OSError:
+        return None
+    return f"{cursor_path}|{st.st_mtime_ns}|{st.st_size}|{preferred_size}"
+
+
+def get_cached_xcursor_images(
+    cursor_path: Path, preferred_size: int = 32
+) -> list[tuple[QImage, int, int, int]]:
+    """LRU-cached variant of :func:`parse_xcursor_images` (thread-safe)."""
+    key = _image_frame_key(cursor_path, preferred_size)
+    if key is not None:
+        with _CACHE_LOCK:
+            hit = _FRAME_CACHE.get(key)
+            if hit is not None:
+                _FRAME_CACHE.move_to_end(key)
+                return list(hit)
+    frames = parse_xcursor_images(cursor_path, preferred_size)
+    if key is not None and frames:
+        with _CACHE_LOCK:
+            _FRAME_CACHE[key] = frames
+            _FRAME_CACHE.move_to_end(key)
+            while len(_FRAME_CACHE) > _FRAME_CACHE_LIMIT:
+                _FRAME_CACHE.popitem(last=False)
+    return frames

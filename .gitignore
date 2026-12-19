@@ -33,8 +33,6 @@ Thumbs.db
 .coverage
 htmlcov/
 .pytest_cache/
-# Windows UI smoke screenshots (regenerate: scripts/win_ui_smoke.py)
-win_ui_smoke*.png
 
 # Packaging tools
 tools/

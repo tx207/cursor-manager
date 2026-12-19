@@ -11,6 +11,8 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from .i18n import tr
+
 
 def _member_path(name: str) -> PurePosixPath:
     normalized = name.replace("\\", "/")
@@ -159,3 +161,22 @@ def export_theme_zip(theme_dir: Path, output_path: Path) -> None:
         raise
     finally:
         shutil.rmtree(temporary.parent, ignore_errors=True)
+
+
+def validate_internal_symlinks(theme_dir: Path) -> None:
+    """Ensure every symlink inside theme_dir resolves strictly inside theme_dir."""
+    if theme_dir.is_symlink():
+        raise ValueError(tr("err_theme_dir_symlink"))
+    root_resolved = theme_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(theme_dir, followlinks=False):
+        base = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            entry = base / name
+            if entry.is_symlink():
+                raw_target = os.readlink(entry)
+                target_path = Path(raw_target)
+                if target_path.is_absolute():
+                    raise ValueError(tr("err_symlink_absolute", name=entry.name, target=raw_target))
+                resolved_target = (entry.parent / target_path).resolve()
+                if not resolved_target.is_relative_to(root_resolved):
+                    raise ValueError(tr("err_symlink_escape", name=entry.name, target=raw_target))

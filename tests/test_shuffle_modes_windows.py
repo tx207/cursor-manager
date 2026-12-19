@@ -40,7 +40,6 @@ from cursor_shuffle import ui as ui_module  # noqa: E402
 from cursor_shuffle.ui import (  # noqa: E402
     BLZ_DOWNLOAD_LINKS,
     BLZ_OFFICIAL_LINK_KEYS,
-    BLZ_HIGHLIGHT_LINK_KEYS,
     BlzGuideDialog,
     CheckerboardCanvas,
     CursorPreviewWidget,
@@ -1083,19 +1082,26 @@ class TestBlzGuideAndVersion(unittest.TestCase):
                 "https://x.com/BLZ_pixel",
                 "https://www.pixiv.net/users/5180178",
                 "https://ko-fi.com/blz_404",
-                "https://ko-fi.com/blz_404/shop",
-                "https://vsthemes.org/en/cursors/anime/72070-vivian-zzz.html",
+                "https://vsthemes.org/en/user/BLZ/",
             ],
         )
         keys = [key for key, _url in BLZ_DOWNLOAD_LINKS]
         for key in BLZ_OFFICIAL_LINK_KEYS:
             self.assertLess(keys.index(key), 2)  # official channels listed first
 
-    def test_kofi_links_are_highlighted_above_other_blz_links(self):
-        self.assertEqual(BLZ_HIGHLIGHT_LINK_KEYS, {"blz_link_kofi", "blz_link_kofi_shop"})
-        dialog = BlzGuideDialog(None, Translator("en"))
-        highlighted = [frame for frame in dialog.findChildren(ui_module.QFrame) if frame.objectName() == "kofiHighlight"]
-        self.assertEqual(len(highlighted), 2)
+    def test_official_links_section_precedes_third_party(self):
+        from PySide6.QtWidgets import QLabel
+
+        tr = Translator("en")
+        official_text = tr.tr("blz_section_official")
+        third_party_text = tr.tr("blz_section_third_party")
+        dialog = BlzGuideDialog(None, tr)
+        sections = [
+            lbl.text()
+            for lbl in dialog.findChildren(QLabel)
+            if lbl.text() in (official_text, third_party_text)
+        ]
+        self.assertEqual(sections, [official_text, third_party_text])
         dialog.close()
         dialog.deleteLater()
 
