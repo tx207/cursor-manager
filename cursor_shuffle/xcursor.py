@@ -51,6 +51,11 @@ LOCAL_SHARE_THEMES = XDG_DATA_HOME / "icons"
 USER_THEMES = _windows_theme_dir() if sys.platform == "win32" else LOCAL_SHARE_THEMES
 LEGACY_USER_THEMES = Path.home() / ".icons"
 
+CUSTOM_THEME_MARKERS = (
+    ".cursor-shuffle-custom-theme.json",
+    ".cursorpack-manager-custom-theme.json",
+)
+
 CursorFrame = tuple[QImage, int, int, int]
 _ROLE_ALIASES = {
     "default": ("left_ptr", "arrow"),
@@ -59,8 +64,6 @@ _ROLE_ALIASES = {
     "text": ("xterm", "ibeam"),
     "fleur": ("move", "size_all"),
 }
-_THUMBNAILS: OrderedDict[tuple[str, int], tuple[tuple[int, int], QIcon]] = OrderedDict()
-_THUMBNAIL_CACHE_SIZE = 128
 
 
 def get_system_theme_dirs() -> tuple[Path, ...]:
@@ -115,7 +118,7 @@ def parse_xcursor(filepath: Path, preferred_size: int = 24) -> list[CursorFrame]
         return []
 
     header_size, version, ntoc = struct.unpack_from("<III", data, 4)
-    if header_size != 16 or version != 0x10000 or not 0 < ntoc <= 1024:
+    if header_size != 16 or version != 0x10000 or not 0 < ntoc <= 4096:
         return []
     if 16 + ntoc * 12 > len(data):
         return []
@@ -159,15 +162,16 @@ def parse_xcursor(filepath: Path, preferred_size: int = 24) -> list[CursorFrame]
             pixels = payload[:required]
             if sys.byteorder != "little":
                 pixels = b"".join(pixels[offset:offset + 4][::-1] for offset in range(0, required, 4))
-            image = QImage(pixels, width, height, QImage.Format.Format_ARGB32).copy()
+            # Xcursor stores premultiplied ARGB pixels.
+            image = QImage(pixels, width, height, width * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
         if image.isNull():
             continue
-        frames.append((image, xhot, yhot, delay))
+        frames.append((image, int(xhot), int(yhot), max(25, int(delay) or 60)))
 
     if frames and preferred_size > 0:
-        matching = [frame for frame in frames if frame[0].width() == preferred_size and frame[0].height() == preferred_size]
-        if matching:
-            return matching
+        sizes = {frame[0].width() for frame in frames}
+        best_size = min(sizes, key=lambda s: (abs(s - preferred_size), -s))
+        frames = [frame for frame in frames if frame[0].width() == best_size]
     return frames
 
 
@@ -179,6 +183,8 @@ def parse_xcursor_images(filepath: Path, preferred_size: int = 24) -> list[Curso
 def load_theme_info(theme_dir: Path) -> dict[str, Any] | None:
     """Load metadata shared by Xcursor and native Windows cursor themes."""
     theme_dir = Path(theme_dir)
+    if theme_dir.name == "default":
+        return None
     index_file = theme_dir / "index.theme"
     cursors_dir = theme_dir / "cursors"
     if not index_file.is_file() or not cursors_dir.is_dir():
@@ -210,7 +216,12 @@ def load_theme_info(theme_dir: Path) -> dict[str, Any] | None:
     cursor_format = values.get("cursorformat", "").lower()
     theme_format = "windows" if platform == "windows" or cursor_format in ("cur-ani", "windows", "cur", "ani") else "xcursor"
     customized = values.get("x-cursorshuffle-customized", "").lower() in ("true", "1", "yes")
-    customized = customized or theme_dir.name.startswith("CursorShuffle-")
+    customized = (
+        customized
+        or theme_dir.name.startswith(("CursorShuffle-", "CursorShuffleMixed-"))
+        or any((theme_dir / marker).is_file() for marker in CUSTOM_THEME_MARKERS)
+    )
+    is_user = any(theme_dir == root or root in theme_dir.parents for root in get_user_theme_dirs())
     return {
         "id": theme_dir.name,
         "name": values.get("name", theme_dir.name),
@@ -222,6 +233,8 @@ def load_theme_info(theme_dir: Path) -> dict[str, Any] | None:
         "inherits": values.get("inherits", ""),
         "example": values.get("example", ""),
         "cursor_files": cursor_files,
+        "count": len(cursor_files),
+        "user": is_user,
         "customized": customized,
         "custom": customized,
         "format": theme_format,
@@ -261,27 +274,48 @@ def scan_themes(include_custom: bool = True) -> list[dict[str, Any]]:
     return sorted(themes.values(), key=lambda theme: (not theme.get("user", False), theme["name"].lower()))
 
 
-def resolve_theme_inheritance_chain(theme_id: str) -> list[dict[str, Any]]:
-    chain: list[dict[str, Any]] = []
+def resolve_theme_inheritance_chain(theme_path: Path, max_depth: int = 5) -> list[Path]:
+    """Resolve theme directory followed by parent theme directories from Inherits=."""
+    search_roots = [*get_user_theme_dirs(), *get_system_theme_dirs()]
+    chain: list[Path] = []
     visited: set[str] = set()
-    current_id = theme_id
-    # User themes override system themes with the same ID.
-    bases = (*get_user_theme_dirs(), *get_system_theme_dirs())
-    while current_id and current_id not in visited:
-        visited.add(current_id)
-        info = None
-        for base in bases:
-            candidate = load_theme_info(base / current_id)
-            if candidate is not None:
-                info = candidate
-                break
-        if info is None:
-            break
-        chain.append(info)
-        parents = [part.strip() for part in info.get("inherits", "").split(",") if part.strip()]
-        if not parents:
-            break
-        current_id = parents[0]
+    queue: list[Path] = [Path(theme_path)]
+
+    while queue and len(chain) < max_depth:
+        curr = queue.pop(0)
+        key = curr.name
+        if key in visited or not curr.is_dir():
+            continue
+        visited.add(key)
+        chain.append(curr)
+
+        idx = curr / "index.theme"
+        if not idx.is_file():
+            continue
+        inherits_raw = ""
+        section = ""
+        try:
+            for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("["):
+                    section = s
+                elif "=" in s and section == "[Icon Theme]":
+                    k, v = s.split("=", 1)
+                    if k.strip().lower() == "inherits":
+                        inherits_raw = v.strip()
+                        break
+        except OSError:
+            pass
+
+        for parent_id in [x.strip() for x in inherits_raw.replace(";", ",").split(",") if x.strip()]:
+            if parent_id in visited:
+                continue
+            for root in search_roots:
+                cand = root / parent_id
+                if (cand / "cursors").is_dir():
+                    queue.append(cand)
+                    break
+
     return chain
 
 
@@ -374,48 +408,69 @@ def validate_internal_symlinks(theme_dir: Path) -> bool:
     return True
 
 
-def _theme_fingerprint(theme_dir: Path) -> tuple[int, int]:
-    try:
-        index = theme_dir / "index.theme"
-        cursors = theme_dir / "cursors"
-        return (index.stat().st_mtime_ns, cursors.stat().st_mtime_ns)
-    except OSError:
-        return (0, 0)
+def _thumbnail_source(theme_dir: Path) -> Path | None:
+    return find_cursor_file(Path(theme_dir), "default")
 
 
 def get_thumbnail_if_cached(theme_dir: Path, preferred_size: int = 24) -> QIcon | None:
-    """Return a cached thumbnail without doing filesystem/image decoding."""
+    """Non-blocking thumbnail lookup on the GUI thread; None on cache miss."""
     theme_dir = Path(theme_dir)
-    key = (str(theme_dir.resolve()), preferred_size)
-    entry = _THUMBNAILS.get(key)
-    if entry is None or entry[0] != _theme_fingerprint(theme_dir):
-        return None
-    _THUMBNAILS.move_to_end(key)
-    return entry[1]
-
-
-def prime_thumbnail_cache(theme_dir: Path, preferred_size: int = 24) -> bool:
-    """Decode and cache a theme thumbnail; return False when unavailable."""
-    theme_dir = Path(theme_dir)
-    cursor_file = find_cursor_file(theme_dir, "default")
+    cursor_file = _thumbnail_source(theme_dir)
     if cursor_file is None:
-        return False
-    frames = extract_preview_frames(theme_dir, "default", preferred_size)
-    if not frames:
-        return False
-    pixmap = QPixmap.fromImage(frames[0][0]).scaled(
+        return None
+    try:
+        mtime_ns = cursor_file.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = (str(cursor_file), mtime_ns, preferred_size)
+    with _CACHE_LOCK:
+        icon = _THUMBNAIL_CACHE.get(key)
+        if icon is not None:
+            return icon
+        image = _THUMBNAIL_IMAGE_CACHE.get(key)
+        if image is not None:
+            _THUMBNAIL_IMAGE_CACHE.move_to_end(key)
+    if image is None:
+        return None
+    pixmap = QPixmap.fromImage(image).scaled(
         preferred_size,
         preferred_size,
         Qt.AspectRatioMode.KeepAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
     )
     if pixmap.isNull():
+        return None
+    pixmap.setDevicePixelRatio(1.0)
+    icon = QIcon(pixmap)
+    with _CACHE_LOCK:
+        _THUMBNAIL_CACHE[key] = icon
+        while len(_THUMBNAIL_CACHE) > _THUMBNAIL_LIMIT:
+            _THUMBNAIL_CACHE.pop(next(iter(_THUMBNAIL_CACHE)))
+    return icon
+
+
+def prime_thumbnail_cache(theme_dir: Path, preferred_size: int = 24) -> bool:
+    """Decode and cache a theme thumbnail QImage. Safe to call on worker threads."""
+    theme_dir = Path(theme_dir)
+    cursor_file = _thumbnail_source(theme_dir)
+    if cursor_file is None:
         return False
-    key = (str(theme_dir.resolve()), preferred_size)
-    _THUMBNAILS[key] = (_theme_fingerprint(theme_dir), QIcon(pixmap))
-    _THUMBNAILS.move_to_end(key)
-    while len(_THUMBNAILS) > _THUMBNAIL_CACHE_SIZE:
-        _THUMBNAILS.popitem(last=False)
+    try:
+        mtime_ns = cursor_file.stat().st_mtime_ns
+    except OSError:
+        return False
+    key = (str(cursor_file), mtime_ns, preferred_size)
+    with _CACHE_LOCK:
+        if key in _THUMBNAIL_IMAGE_CACHE or key in _THUMBNAIL_CACHE:
+            return True
+    frames = extract_preview_frames(theme_dir, "default", preferred_size)
+    if not frames:
+        return False
+    with _CACHE_LOCK:
+        _THUMBNAIL_IMAGE_CACHE[key] = frames[0][0]
+        _THUMBNAIL_IMAGE_CACHE.move_to_end(key)
+        while len(_THUMBNAIL_IMAGE_CACHE) > _THUMBNAIL_LIMIT:
+            _THUMBNAIL_IMAGE_CACHE.popitem(last=False)
     return True
 
 

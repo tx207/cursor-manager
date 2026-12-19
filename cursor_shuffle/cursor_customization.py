@@ -85,6 +85,7 @@ def generate_mixed_cursor_theme(
     role_assignments: dict[str, str],
     output_root: Path,
     theme_name: str | None = None,
+    display_label: str | None = None,
 ) -> tuple[str, Path]:
     """Create a complete mixed theme without modifying source themes.
 
@@ -161,7 +162,12 @@ def generate_mixed_cursor_theme(
                 _link_or_copy(anchor_path, cursors_dir / f"{alias}{anchor_path.suffix}")
 
         base_name = load_theme_info(themes[base_id]) or {}
-        display_name = theme_name or f"Mixed ({base_name.get('name', base_id)})"
+        if theme_name:
+            display_name = theme_name
+        elif display_label:
+            display_name = f"Cursor Shuffle - {display_label}"
+        else:
+            display_name = f"Mixed ({base_name.get('name', base_id)})"
         native = any(path.suffix.lower() in (".cur", ".ani") for path in cursors_dir.iterdir())
         (staging / "index.theme").write_text(
             "[Icon Theme]\n"

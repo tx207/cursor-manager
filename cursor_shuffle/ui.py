@@ -1553,7 +1553,13 @@ class CursorPreviewWidget(QFrame):
             return
 
         cursor_path, inherited_from = cursor_info
-        frames = parse_xcursor(cursor_path, self._current_size)
+        raw_frames = parse_xcursor(cursor_path, self._current_size)
+        frames: list[tuple[QPixmap, int, int, int]] = []
+        for frame_img, xhot, yhot, delay in raw_frames:
+            pix = QPixmap.fromImage(frame_img) if isinstance(frame_img, QImage) else frame_img
+            pix.setDevicePixelRatio(1.0)
+            if not pix.isNull():
+                frames.append((pix, int(xhot), int(yhot), int(delay)))
         if not frames:
             canvas.set_cursor_frame(None)
             canvas.setToolTip(f"{name} uses {source} (unsupported or invalid Xcursor file)")
@@ -1777,7 +1783,7 @@ class MainWindow(QMainWindow):
 
     def _on_global_mouse_click(self) -> None:
         if hasattr(self, "trigger_checks") and self.trigger_checks.get("clicks") and self.trigger_checks["clicks"].isChecked():
-            self.trigger_random(trigger="manual")
+            self.randomize(trigger="manual")
 
     def _on_triggers_changed(self, _on: bool = False) -> None:
         """Live-preview: enable dependent controls + flag conflicting situations."""

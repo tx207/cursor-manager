@@ -22,7 +22,6 @@ from .gnome_cursor_theme import ensure_scalable_cursor_theme
 from .i18n import tr
 from .xcursor import (
     IS_FLATPAK,
-    LOCAL_SHARE_THEMES,
     XDG_DATA_HOME as USER_XDG_DATA_HOME,
     get_user_theme_dirs,
     scan_themes,
@@ -176,7 +175,7 @@ class LinuxBackend:
                         Path(theme["path"]),
                         theme_id,
                         int(size),
-                        LOCAL_SHARE_THEMES.parent,
+                        self.XDG_DATA_HOME,
                     )
                     if not compatible:
                         errors.append(message)
@@ -194,23 +193,22 @@ class LinuxBackend:
             if not ok2 and msg2:
                 errors.append(f"gsettings size: {msg2}")
 
-        # 2. GTK 3 & GTK 4 settings.ini (native only; Flatpak uses dconf)
-        if not IS_FLATPAK:
-            for gtk_ver in ("gtk-3.0", "gtk-4.0"):
-                gtk_ini = config_root / gtk_ver / "settings.ini"
-                try:
-                    if gtk_ini.exists() or "gnome" in env:
-                        self.update_ini_section(
-                            gtk_ini,
-                            "[Settings]",
-                            {
-                                "gtk-cursor-theme-name": theme_id,
-                                "gtk-cursor-theme-size": str(int(size)),
-                            },
-                        )
-                        ok_any = True
-                except OSError as e:
-                    errors.append(f"{gtk_ver}: {e}")
+        # 2. GTK 3 & GTK 4 settings.ini (standalone GTK apps and Flatpak GNOME)
+        for gtk_ver in ("gtk-3.0", "gtk-4.0"):
+            gtk_ini = config_root / gtk_ver / "settings.ini"
+            try:
+                if gtk_ini.exists() or "gnome" in env:
+                    self.update_ini_section(
+                        gtk_ini,
+                        "[Settings]",
+                        {
+                            "gtk-cursor-theme-name": theme_id,
+                            "gtk-cursor-theme-size": str(int(size)),
+                        },
+                    )
+                    ok_any = True
+            except OSError as e:
+                errors.append(f"{gtk_ver}: {e}")
 
         # 3. XFCE
         if is_xfce or shutil.which("xfconf-query"):
@@ -257,54 +255,66 @@ class LinuxBackend:
                 except OSError as e:
                     errors.append(f"KDE config: {e}")
 
-        # 5. Hyprland
-        if "hyprland" in env or shutil.which("hyprctl"):
+        # 5. Hyprland (host-only tooling)
+        if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
             if IS_FLATPAK:
                 errors.append(tr("backend_flatpak_unsupported", de="Hyprland"))
             else:
-                hypr_conf = config_root / "hypr" / "hyprland.conf"
-                if hypr_conf.exists():
-                    try:
-                        self.update_ini_section(
-                            hypr_conf,
-                            "[cursor]",
-                            {"theme": theme_id, "size": str(int(size))},
-                        )
-                        ok_any = True
-                    except OSError as e:
-                        errors.append(f"Hyprland: {e}")
+                ok, msg = self.run(["hyprctl", "setcursor", theme_id, str(int(size))])
+                if ok:
+                    ok_any = True
+                elif msg:
+                    errors.append(f"hyprctl: {msg}")
 
-        # 6. Xresources (fallback for minimal WMs)
-        xresources = self.HOME / ".Xresources"
-        if xresources.exists() or not ok_any:
+        # 6. Standard Xcursor default fallbacks in the user icon directories
+        default_roots = [self.XDG_DATA_HOME / "icons"]
+        if not IS_FLATPAK:
+            for base_dir in get_user_theme_dirs():
+                if base_dir not in default_roots:
+                    default_roots.append(base_dir)
+        for base_dir in default_roots:
             try:
                 self.update_ini_section(
-                    xresources,
-                    "! Cursor Shuffle",
-                    {
-                        "Xcursor.theme": theme_id,
-                        "Xcursor.size": str(int(size)),
-                    },
+                    base_dir / "default" / "index.theme",
+                    "[Icon Theme]",
+                    {"Inherits": theme_id},
                 )
                 ok_any = True
-                self.run(["xrdb", "-merge", str(xresources)], timeout=2.0)
+            except OSError as e:
+                errors.append(f"{base_dir}/default: {e}")
+
+        # 7. Xresources fallback for X11 / XWayland clients (skipped inside Flatpak: no home access)
+        if not IS_FLATPAK:
+            try:
+                xr = self.HOME / ".Xresources"
+                old = xr.read_text(errors="replace") if xr.exists() else ""
+                rows = [
+                    x
+                    for x in old.splitlines()
+                    if not x.startswith(("Xcursor.theme:", "Xcursor.size:", "Xcursor.theme=", "Xcursor.size="))
+                ]
+                rows += [f"Xcursor.theme: {theme_id}", f"Xcursor.size: {int(size)}"]
+                xr.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                if shutil.which("xrdb") and os.environ.get("DISPLAY"):
+                    self.run(["xrdb", "-merge", str(xr)])
+                ok_any = True
             except OSError as e:
                 errors.append(f"Xresources: {e}")
 
+        os.environ["XCURSOR_THEME"] = theme_id
+        os.environ["XCURSOR_SIZE"] = str(int(size))
         return ok_any, errors
 
-    def build_cli_command(self, args: str, entry_script: Path | None = None) -> str:
-        if entry_script:
-            script = entry_script.resolve()
-        else:
-            script = Path(sys.argv[0]).resolve()
-        if script.suffix == ".py":
-            cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
-        else:
-            cmd = shlex.quote(str(script))
-        if args:
-            cmd += f" {args}"
-        return cmd
+    def build_cli_command(self, args: str = "--random", entry_script: Path | None = None) -> str:
+        """Return safe executable CLI command string for Flatpak, frozen, or native Python."""
+        if IS_FLATPAK:
+            flatpak_id = os.environ.get("FLATPAK_ID", APP_ID)
+            return f"flatpak run {shlex.quote(flatpak_id)} {args}".strip()
+        if getattr(sys, "frozen", False) and entry_script is None:
+            return f"{shlex.quote(sys.executable)} {args}".strip()
+        if entry_script is None:
+            entry_script = Path(__file__).resolve().parent.parent / "main.py"
+        return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(entry_script).resolve()))} {args}".strip()
 
     # --- GNOME Global Shortcut ---
     @staticmethod
@@ -319,71 +329,78 @@ class LinuxBackend:
         prefix = "".join(f"<{modifiers[part.lower()]}>" for part in parts[:-1] if part.lower() in modifiers)
         return f"{prefix}{key}"
 
-    def set_global_shortcut(self, shortcut: str) -> tuple[bool, str]:
-        shortcut = self._gnome_shortcut(shortcut)
-        command = self.build_cli_command("--random")
+    def set_global_shortcut(
+        self, shortcut: str = "<Primary><Alt>r", entry_script: Path | None = None
+    ) -> tuple[bool, str]:
+        accel = self._gnome_shortcut(shortcut)
+        if not shutil.which("gsettings"):
+            return False, tr("gnome_gsettings_missing")
+
+        ok, raw = self.run(["gsettings", "get", self.GNOME_MEDIA_SCHEMA, "custom-keybindings"])
+        if not ok:
+            return False, tr("gnome_shortcut_read_failed", detail=raw)
+
+        cleaned = raw.strip()
+        if cleaned.startswith("@as "):
+            cleaned = cleaned[4:].strip()
         try:
-            if IS_FLATPAK:
-                ok, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}binding", f"'{shortcut}'"])
-                ok2, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}name", f"'Cursor Shuffle Random'"])
-                ok3, _ = self.run(["dconf", "write", f"{self.GNOME_CUSTOM_SLOT}command", f"'{command}'"])
-                if ok and ok2 and ok3:
-                    # Add to the list
-                    ok4, out = self.run(["dconf", "read", f"{self.GNOME_CUSTOM_BASE}"])
-                    if ok:
-                        current = out.strip()
-                        if current == "@as []":
-                            new_list = f"['{self.GNOME_CUSTOM_SLOT}']"
-                        else:
-                            new_list = current.rstrip("]") + f", '{self.GNOME_CUSTOM_SLOT}']"
-                        self.run(["dconf", "write", self.GNOME_CUSTOM_BASE, new_list])
-                    return True, tr("shortcut_set")
-                return False, tr("shortcut_failed")
-            else:
-                ok, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "binding", shortcut])
-                ok2, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "name", "Cursor Shuffle Random"])
-                ok3, _ = self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT, "command", command])
-                if ok and ok2 and ok3:
-                    # Add to the list
-                    ok4, out = self.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])
-                    if ok:
-                        current = out.strip()
-                        if current == "@as []":
-                            new_list = f"['{self.GNOME_CUSTOM_SLOT}']"
-                        else:
-                            new_list = current.rstrip("]") + f", '{self.GNOME_CUSTOM_SLOT}']"
-                        self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", new_list])
-                    return True, tr("shortcut_set")
-                return False, tr("shortcut_failed")
-        except Exception as e:
-            return False, str(e)
+            paths = list(ast.literal_eval(cleaned)) if cleaned else []
+        except Exception:
+            paths = []
+
+        if self.GNOME_CUSTOM_SLOT not in paths:
+            paths.append(self.GNOME_CUSTOM_SLOT)
+            formatted_list = "[" + ", ".join(f"'{p}'" for p in paths) + "]"
+            ok_set, err_set = self.run(
+                ["gsettings", "set", self.GNOME_MEDIA_SCHEMA, "custom-keybindings", formatted_list]
+            )
+            if not ok_set:
+                return False, tr("gnome_shortcut_update_failed", detail=err_set)
+
+        item_schema = f"{self.GNOME_MEDIA_SCHEMA}.custom-keybinding:{self.GNOME_CUSTOM_SLOT}"
+        cmd = self.build_cli_command("--random", entry_script=entry_script)
+
+        for key, val in (
+            ("name", tr("gnome_shortcut_name")),
+            ("command", cmd),
+            ("binding", accel),
+        ):
+            ok_k, err_k = self.run(["gsettings", "set", item_schema, key, val])
+            if not ok_k:
+                return False, tr("gnome_shortcut_key_failed", key=key, detail=err_k)
+
+        return True, tr("gnome_shortcut_registered", accel=accel, cmd=cmd)
 
     def remove_global_shortcut(self) -> tuple[bool, str]:
+        if not shutil.which("gsettings"):
+            return False, tr("gnome_gsettings_missing")
+        ok, raw = self.run(["gsettings", "get", self.GNOME_MEDIA_SCHEMA, "custom-keybindings"])
+        if not ok:
+            return False, raw
+        cleaned = raw.strip()
+        if cleaned.startswith("@as "):
+            cleaned = cleaned[4:].strip()
         try:
-            if IS_FLATPAK:
-                self.run(["dconf", "reset", "-f", self.GNOME_CUSTOM_SLOT])
-                ok, out = self.run(["dconf", "read", self.GNOME_CUSTOM_BASE])
-                if ok:
-                    current = out.strip()
-                    if self.GNOME_CUSTOM_SLOT in current:
-                        new_list = current.replace(f"'{self.GNOME_CUSTOM_SLOT}', ", "").replace(f"'{self.GNOME_CUSTOM_SLOT}'", "")
-                        self.run(["dconf", "write", self.GNOME_CUSTOM_BASE, new_list])
-                return True, tr("shortcut_removed")
-            else:
-                self.run(["gsettings", "reset", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + self.GNOME_CUSTOM_SLOT])
-                ok, out = self.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])
-                if ok:
-                    current = out.strip()
-                    if self.GNOME_CUSTOM_SLOT in current:
-                        new_list = current.replace(f"'{self.GNOME_CUSTOM_SLOT}', ", "").replace(f"'{self.GNOME_CUSTOM_SLOT}'", "")
-                        self.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", new_list])
-                return True, tr("shortcut_removed")
-        except Exception as e:
-            return False, str(e)
+            paths = [p for p in ast.literal_eval(cleaned) if p != self.GNOME_CUSTOM_SLOT] if cleaned else []
+        except Exception:
+            paths = []
+        formatted_list = "[" + ", ".join(f"'{p}'" for p in paths) + "]" if paths else "@as []"
+        ok_set, err_set = self.run(
+            ["gsettings", "set", self.GNOME_MEDIA_SCHEMA, "custom-keybindings", formatted_list]
+        )
+        item_schema = f"{self.GNOME_MEDIA_SCHEMA}.custom-keybinding:{self.GNOME_CUSTOM_SLOT}"
+        for key in ("name", "command", "binding"):
+            self.run(["gsettings", "reset", item_schema, key])
+        if not ok_set:
+            return False, err_set
+        return True, tr("gnome_shortcut_removed")
 
     # --- Autostart ---
     def _flatpak_autostart_portal(self, enable: bool) -> tuple[bool, str]:
-        from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBus
+        try:
+            from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage
+        except ImportError:
+            return False, tr("autostart_gdbus_missing")
 
         if not QDBusConnection.sessionBus().isConnected():
             return False, tr("autostart_portal_error", detail="D-Bus session bus unavailable")
@@ -698,7 +715,7 @@ def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
     return _backend().apply_theme(theme_id, size)
 
 
-def build_cli_command(args: str, entry_script: str | None = None) -> str:
+def build_cli_command(args: str, entry_script: Path | None = None) -> str:
     return _backend().build_cli_command(args, entry_script)
 
 

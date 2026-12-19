@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -25,7 +25,9 @@ sys.path.insert(0, str(ROOT))
 
 from cursor_shuffle import APP_NAME, APP_VERSION
 from cursor_shuffle.cursor_customization import generate_mixed_cursor_theme
+from cursor_shuffle.gnome_cursor_theme import ensure_scalable_cursor_theme
 from cursor_shuffle.i18n import Translator
+from cursor_shuffle.platform_backend import LinuxBackend
 from cursor_shuffle.randomizer import (
     CANONICAL_ROLES,
     default_settings,
@@ -40,6 +42,7 @@ from cursor_shuffle.randomizer import (
     save_settings_file,
 )
 from cursor_shuffle.xcursor import (
+    USER_THEMES,
     _resolve_xdg_data_home,
     _windows_theme_dir,
     extract_preview_frames,
@@ -49,7 +52,6 @@ from cursor_shuffle.xcursor import (
     parse_xcursor,
     resolve_theme_inheritance_chain,
     scan_themes,
-    USER_THEMES,
     validate_internal_symlinks,
 )
 from cursor_shuffle.archive_safe import extract_themes_safely, export_theme_zip
@@ -268,6 +270,35 @@ class TestCursorShuffle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_internal_symlinks(theme_link)
 
+    def test_flatpak_theme_dirs_only_include_host_icons(self) -> None:
+        with patch("cursor_shuffle.xcursor.IS_FLATPAK", True):
+            self.assertEqual(
+                get_system_theme_dirs(),
+                (Path("/run/host/share/icons"), Path("/run/host/user-share/icons")),
+            )
+
+    def test_flatpak_user_themes_use_shared_xdg_icons_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            icons_dir = Path(tmp) / "share" / "icons"
+            theme = icons_dir / "Demo"
+            (theme / "cursors").mkdir(parents=True)
+            (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n")
+            with (
+                patch("cursor_shuffle.xcursor.IS_FLATPAK", True),
+                patch("cursor_shuffle.xcursor.USER_THEMES", icons_dir),
+                patch("cursor_shuffle.xcursor.LOCAL_SHARE_THEMES", icons_dir),
+                patch("cursor_shuffle.xcursor.LEGACY_USER_THEMES", Path(tmp) / ".icons"),
+                patch("cursor_shuffle.xcursor.get_system_theme_dirs", return_value=()),
+            ):
+                self.assertEqual(get_user_theme_dirs(), (icons_dir,))
+                themes = scan_themes()
+
+            self.assertEqual([theme["id"] for theme in themes], ["Demo"])
+            self.assertEqual(themes[0]["path"], str(theme))
+            self.assertIsInstance(themes[0]["path"], str)
+            self.assertEqual(themes[0]["count"], 0)
+            self.assertTrue(themes[0]["user"])
+
     def test_xdg_data_home_respects_absolute_override_and_defaults(self) -> None:
         home = Path("/home/alice")
         self.assertEqual(
@@ -300,32 +331,185 @@ class TestCursorShuffle(unittest.TestCase):
     def test_user_theme_write_root_matches_first_discovery_root(self) -> None:
         self.assertEqual(USER_THEMES, get_user_theme_dirs()[0])
 
-    def test_flatpak_theme_dirs_only_include_host_icons(self) -> None:
-        with patch("cursor_shuffle.xcursor.IS_FLATPAK", True):
-            self.assertEqual(
-                get_system_theme_dirs(),
-                (Path("/run/host/share/icons"), Path("/run/host/user-share/icons")),
-            )
-
-    def test_flatpak_user_themes_use_shared_xdg_icons_directory(self) -> None:
+    def test_load_theme_info_skips_default_and_includes_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            icons_dir = Path(tmp) / "share" / "icons"
+            root = Path(tmp)
+            default_dir = root / "default"
+            (default_dir / "cursors").mkdir(parents=True)
+            (default_dir / "index.theme").write_text("[Icon Theme]\nInherits=Demo\n")
+            self.assertIsNone(load_theme_info(default_dir))
+
+            demo = root / "Demo"
+            (demo / "cursors").mkdir(parents=True)
+            (demo / "index.theme").write_text("[Icon Theme]\nName=Demo\n")
+            make_synthetic_xcursor(demo / "cursors" / "default", size=16)
+            info = load_theme_info(demo)
+            self.assertIsNotNone(info)
+            self.assertEqual(info["path"], str(demo))
+            self.assertEqual(info["count"], 1)
+
+    def test_parse_xcursor_selects_closest_size_premultiplied_and_clamps_delay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfile = Path(tmp) / "left_ptr"
+            header = struct.pack("<4sIII", b"Xcur", 16, 0x10000, 2)
+            pos1 = 16 + 24
+            chunk1 = struct.pack("<IIIIIIIII", 36, 0xFFFD0002, 16, 1, 16, 16, 1, 1, 0) + (
+                b"\x00\x00\x80\x80" * (16 * 16)
+            )
+            pos2 = pos1 + len(chunk1)
+            chunk2 = struct.pack("<IIIIIIIII", 36, 0xFFFD0002, 32, 1, 32, 32, 2, 2, 10) + (
+                b"\x00\x00\x80\x80" * (32 * 32)
+            )
+            toc = struct.pack("<III", 0xFFFD0002, 16, pos1) + struct.pack("<III", 0xFFFD0002, 32, pos2)
+            cfile.write_bytes(header + toc + chunk1 + chunk2)
+
+            frames = parse_xcursor(cfile, preferred_size=28)
+            self.assertEqual(len(frames), 1)
+            img, xhot, yhot, delay = frames[0]
+            self.assertIsInstance(img, QImage)
+            self.assertEqual(img.format(), QImage.Format.Format_ARGB32_Premultiplied)
+            self.assertEqual((img.width(), img.height(), xhot, yhot, delay), (32, 32, 2, 2, 25))
+
+    def test_resolve_inheritance_chain_returns_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "Parent"
+            (parent / "cursors").mkdir(parents=True)
+            (parent / "index.theme").write_text("[Icon Theme]\nName=Parent\n")
+            child = root / "Child"
+            (child / "cursors").mkdir(parents=True)
+            (child / "index.theme").write_text("[Icon Theme]\nName=Child\nInherits=Parent\n")
+            with (
+                patch("cursor_shuffle.xcursor.get_user_theme_dirs", return_value=(root,)),
+                patch("cursor_shuffle.xcursor.get_system_theme_dirs", return_value=()),
+            ):
+                chain = resolve_theme_inheritance_chain(child)
+            self.assertEqual(chain, [child, parent])
+
+    def test_scalable_cursor_compatibility_generates_cursors_scalable_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            theme = root / "Demo"
+            cursors = theme / "cursors"
+            cursors.mkdir(parents=True)
+            (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n")
+            source = cursors / "default"
+            make_synthetic_xcursor(source, size=16)
+            _symlink("default", cursors / "left_ptr")
+            original_bytes = source.read_bytes()
+
+            ok, message = ensure_scalable_cursor_theme(theme, "Demo", 16, root / "data")
+            self.assertTrue(ok, message)
+            generated = root / "data" / "icons" / "Demo" / "cursors_scalable"
+            default_meta = json.loads((generated / "default" / "metadata.json").read_text())
+            left_ptr_meta = json.loads((generated / "left_ptr" / "metadata.json").read_text())
+            self.assertEqual(default_meta, left_ptr_meta)
+            self.assertEqual(default_meta[0]["nominal_size"], 16)
+            self.assertEqual(default_meta[0]["hotspot_x"], 2)
+            self.assertEqual(default_meta[0]["delay"], 50)
+            svg_path = generated / "default" / default_meta[0]["filename"]
+            self.assertTrue(svg_path.is_file())
+            self.assertIn("<svg ", svg_path.read_text(encoding="utf-8"))
+            self.assertEqual(source.read_bytes(), original_bytes)
+
+            marker = (generated / ".cursor-shuffle-generated.json").read_text()
+            ok_cached, _ = ensure_scalable_cursor_theme(theme, "Demo", 16, root / "data")
+            self.assertTrue(ok_cached)
+            self.assertEqual((generated / ".cursor-shuffle-generated.json").read_text(), marker)
+
+    def test_linux_apply_theme_updates_default_xresources_gnome_and_hyprland(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_home = root / ".local" / "share"
+            config_home = root / ".config"
+            icons_dir = data_home / "icons"
             theme = icons_dir / "Demo"
             (theme / "cursors").mkdir(parents=True)
             (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n")
-            with (
-                patch("cursor_shuffle.xcursor.IS_FLATPAK", True),
-                patch("cursor_shuffle.xcursor.USER_THEMES", icons_dir),
-                patch("cursor_shuffle.xcursor.LOCAL_SHARE_THEMES", icons_dir),
-                patch("cursor_shuffle.xcursor.LEGACY_USER_THEMES", Path(tmp) / ".icons"),
-                patch("cursor_shuffle.xcursor.get_system_theme_dirs", return_value=()),
-            ):
-                self.assertEqual(get_user_theme_dirs(), (icons_dir,))
-                themes = scan_themes()
+            make_synthetic_xcursor(theme / "cursors" / "default", size=16)
+            (root / ".Xresources").write_text("Xcursor.theme=OldBroken\nXcursor.size=12\nXft.dpi: 96\n")
 
-            self.assertEqual([theme["id"] for theme in themes], ["Demo"])
-            self.assertEqual(themes[0]["path"], str(theme))
-            self.assertIsInstance(themes[0]["path"], str)
+            backend = LinuxBackend()
+            commands: list[list[str]] = []
+
+            def fake_run(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
+                commands.append(args)
+                if args[:4] == ["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme"]:
+                    meta = icons_dir / "Demo" / "cursors_scalable" / "default" / "metadata.json"
+                    self.assertTrue(meta.is_file())
+                return True, ""
+
+            with (
+                patch("cursor_shuffle.platform_backend.IS_FLATPAK", False),
+                patch.object(backend, "HOME", root),
+                patch.object(backend, "XDG_CONFIG_HOME", config_home),
+                patch.object(backend, "XDG_DATA_HOME", data_home),
+                patch.object(backend, "desktop_environment", return_value="gnome"),
+                patch.object(backend, "run", side_effect=fake_run),
+                patch("cursor_shuffle.platform_backend.scan_themes", return_value=[{"id": "Demo", "path": str(theme)}]),
+                patch("cursor_shuffle.platform_backend.get_user_theme_dirs", return_value=(icons_dir,)),
+                patch("cursor_shuffle.platform_backend.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in {"gsettings", "hyprctl", "xrdb"} else None),
+                patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig", "DISPLAY": ":0"}),
+            ):
+                ok, errors = backend.apply_theme("Demo", 16)
+                self.assertTrue(ok)
+                self.assertEqual(errors, [])
+                self.assertEqual(os.environ["XCURSOR_THEME"], "Demo")
+                self.assertEqual(os.environ["XCURSOR_SIZE"], "16")
+
+            self.assertIn(["hyprctl", "setcursor", "Demo", "16"], commands)
+            self.assertIn(["xrdb", "-merge", str(root / ".Xresources")], commands)
+            default_theme = (icons_dir / "default" / "index.theme").read_text(encoding="utf-8")
+            self.assertIn("Inherits=Demo", default_theme)
+            gtk3 = (config_home / "gtk-3.0" / "settings.ini").read_text(encoding="utf-8")
+            self.assertIn("gtk-cursor-theme-name=Demo", gtk3)
+            self.assertIn("gtk-cursor-theme-size=16", gtk3)
+            xres = (root / ".Xresources").read_text(encoding="utf-8")
+            self.assertIn("Xcursor.theme: Demo", xres)
+            self.assertIn("Xcursor.size: 16", xres)
+            self.assertNotIn("Xcursor.theme=", xres)
+            self.assertIn("Xft.dpi: 96", xres)
+
+    def test_generate_mixed_cursor_theme_accepts_display_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            theme = root / "Demo"
+            (theme / "cursors").mkdir(parents=True)
+            (theme / "index.theme").write_text("[Icon Theme]\nName=Demo\n")
+            (theme / "cursors" / "default").write_bytes(b"DATA")
+            mixed_id, mixed_path = generate_mixed_cursor_theme(
+                {"Demo": theme}, {"default": "Demo"}, root / "icons", display_label="Pinned",
+            )
+            self.assertTrue(mixed_id.startswith("CursorShuffleMixed-"))
+            self.assertIn("Name=Cursor Shuffle - Pinned", (mixed_path / "index.theme").read_text(encoding="utf-8"))
+
+    def test_gnome_shortcut_accepts_entry_script_and_cleans_list(self) -> None:
+        from cursor_shuffle import platform_backend as pb
+
+        backend = LinuxBackend()
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
+            calls.append(args)
+            if args[:3] == ["gsettings", "get", backend.GNOME_MEDIA_SCHEMA]:
+                return True, f"['{backend.GNOME_CUSTOM_SLOT}']"
+            return True, ""
+
+        with (
+            patch("cursor_shuffle.platform_backend.IS_FLATPAK", False),
+            patch("cursor_shuffle.platform_backend.shutil.which", return_value="/usr/bin/gsettings"),
+            patch.object(backend, "run", side_effect=fake_run),
+            patch.object(pb, "_backend", return_value=backend),
+        ):
+            ok_set, _ = pb.register_gnome_custom_shortcut("<Primary><Alt>r", Path("main.py"))
+            self.assertTrue(ok_set)
+            ok_rm, _ = pb.unregister_gnome_custom_shortcut()
+            self.assertTrue(ok_rm)
+
+        self.assertIn(
+            ["gsettings", "set", backend.GNOME_MEDIA_SCHEMA, "custom-keybindings", "@as []"],
+            calls,
+        )
 
     def test_archive_extraction_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
