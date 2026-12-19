@@ -17,7 +17,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QListView
+from PySide6.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parent.parent
 import sys
@@ -76,40 +76,44 @@ class TestCursorShuffle(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_library_checkbox_toggles_with_custom_delegate(self) -> None:
-        from cursor_shuffle.ui import ThemeItemDelegate, ThemeListModel
+        from PySide6.QtWidgets import QListWidgetItem
 
-        model = ThemeListModel()
-        model.set_themes([
-            {"id": "theme1", "name": "Theme 1", "user": True},
-            {"id": "theme2", "name": "Theme 2", "user": False},
-        ], {"theme1"})
-        self.assertEqual(model.rowCount(), 2)
-        self.assertEqual(model.data(model.index(0), ThemeListModel.CheckedRole), Qt.CheckState.Checked)
-        self.assertEqual(model.data(model.index(1), ThemeListModel.CheckedRole), Qt.CheckState.Unchecked)
+        from cursor_shuffle.ui import ThemeItemDelegate, ThemeLibraryList
 
-        # The delegate relies on these flags/roles to draw and toggle the box.
-        flags = model.flags(model.index(1))
-        self.assertTrue(flags & Qt.ItemFlag.ItemIsUserCheckable, flags)
-
-        view = QListView()
-        view.setModel(model)
+        view = ThemeLibraryList()
         view.setItemDelegate(ThemeItemDelegate())
         view.resize(320, 120)
         view.show()
         self.app.processEvents()
-        changed: list[tuple] = []
-        model.dataChanged.connect(lambda *args: changed.append(args))
-        rect = view.visualRect(model.index(1))
-        checkbox_point = QPoint(rect.left() + 6, rect.center().y())
         try:
-            # Clicking the checkbox area must toggle the theme in the pool.
+            specs = [
+                ("theme1", "Theme 1", Qt.CheckState.Checked),
+                ("theme2", "Theme 2", Qt.CheckState.Unchecked),
+            ]
+            for tid, name, state in specs:
+                item = QListWidgetItem(name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setData(Qt.ItemDataRole.UserRole, tid)
+                item.setCheckState(state)
+                view.addItem(item)
+
+            def checked_ids() -> set[str]:
+                return {
+                    view.item(row).data(Qt.ItemDataRole.UserRole)
+                    for row in range(view.count())
+                    if view.item(row).checkState() == Qt.CheckState.Checked
+                }
+
+            self.assertEqual(checked_ids(), {"theme1"})
+
+            # The delegate's checkbox hit-area toggles the pool membership.
+            rect = view.visualItemRect(view.item(1))
+            cb = ThemeItemDelegate._checkbox_rect(view.itemDelegate(), rect)
+            checkbox_point = cb.center()
             QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=checkbox_point)
             self.app.processEvents()
-            self.assertEqual(model.data(model.index(1), ThemeListModel.CheckedRole), Qt.CheckState.Checked)
-            self.assertEqual(model.checked_ids(), {"theme1", "theme2"})
-            self.assertEqual(len(changed), 1)
-            self.assertEqual(changed[0][0], model.index(1))
-            self.assertEqual(list(changed[0][2]), [ThemeListModel.CheckedRole])
+            self.assertEqual(view.item(1).checkState(), Qt.CheckState.Checked)
+            self.assertEqual(checked_ids(), {"theme1", "theme2"})
 
             # Clicking elsewhere in the row must not toggle anything.
             QTest.mouseClick(
@@ -118,15 +122,14 @@ class TestCursorShuffle(unittest.TestCase):
                 pos=QPoint(rect.right() - 4, rect.center().y()),
             )
             self.app.processEvents()
-            self.assertEqual(model.checked_ids(), {"theme1", "theme2"})
+            self.assertEqual(checked_ids(), {"theme1", "theme2"})
+
+            # Direct state changes are the API every toggle path funnels through.
+            view.item(0).setCheckState(Qt.CheckState.Unchecked)
+            self.assertEqual(checked_ids(), {"theme2"})
         finally:
             view.close()
             view.deleteLater()
-
-        # setData is the API every toggle path funnels through.
-        self.assertTrue(model.setData(model.index(0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole))
-        self.assertEqual(model.checked_ids(), {"theme2"})
-        self.assertEqual(model.data(model.index(0), ThemeListModel.CheckedRole), Qt.CheckState.Unchecked)
 
     def test_xcursor_binary_parse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,7 +141,7 @@ class TestCursorShuffle(unittest.TestCase):
             self.assertEqual((pix.width(), pix.height(), xhot, yhot, delay), (24, 24, 2, 2, 50))
 
     def test_cursor_preview_shows_all_files_and_scrolls(self) -> None:
-        from cursor_shuffle.ui import CursorPreviewTile, CursorPreviewWidget
+        from cursor_shuffle.ui import CursorPreviewWidget
 
         with tempfile.TemporaryDirectory() as tmp:
             theme = Path(tmp) / "Demo"
@@ -150,29 +153,24 @@ class TestCursorShuffle(unittest.TestCase):
             _symlink("cursor-00", cursors / "arrow")
             _symlink("cursor-00", cursors / "left_ptr")
 
-            # A single tile can follow the role alias ...
-            tile = CursorPreviewTile("default", theme, preferred_size=16)
-            self.assertIsNotNone(tile._pixmap, "alias left_ptr should resolve for role default")
-            tile.deleteLater()
-
-            # ... but the widget must list every file in cursors/ as its own tile.
+            # The widget must list every file in cursors/ as its own tile.
             expected_roles = {path.name for path in cursors.iterdir()}
-            preview = CursorPreviewWidget(inherit_enabled=False)
+            preview = CursorPreviewWidget(Translator("en"), inherit_enabled=False)
             preview.resize(500, 400)
             try:
-                preview.load_theme(theme, preferred_size=16, async_decode=False)
+                preview.load_theme(theme, preferred_size=16, blocking=True)
                 self.assertEqual(len(preview._tiles), len(expected_roles))
-                self.assertEqual({role for _tile, role in preview._tiles}, expected_roles)
-                self.assertTrue(all(tile._pixmap is not None for tile, _role in preview._tiles))
-                # 5 tiles per row, wrapped in a scroll area.
-                self.assertIsNotNone(preview._scroll.widget())
-                self.assertEqual(preview._grid.count(), len(expected_roles))
+                self.assertEqual(set(preview._tile_cursor_names), expected_roles)
+                self.assertTrue(all(canvas._pixmap is not None for canvas, _label in preview._tiles))
+                # 6 tiles per row, wrapped in a scroll area.
+                self.assertIsNotNone(preview._preview_scroll.widget())
+                self.assertEqual(preview._preview_grid.count(), len(expected_roles))
                 ordered = sorted(expected_roles, key=str.lower)
-                for position, (tile, role) in enumerate(preview._tiles):
-                    self.assertEqual(role, ordered[position])
-                    placed = preview._grid.itemAtPosition(position // 5, position % 5)
-                    self.assertIsNotNone(placed, role)
-                    self.assertIs(placed.widget(), tile, role)
+                for position, (canvas, _label) in enumerate(preview._tiles):
+                    self.assertEqual(preview._tile_cursor_names[position], ordered[position])
+                    placed = preview._preview_grid.itemAtPosition(position // 6, position % 6)
+                    self.assertIsNotNone(placed, preview._tile_cursor_names[position])
+                    self.assertIs(placed.widget().layout().itemAt(0).widget(), canvas)
             finally:
                 preview.close()
                 preview.deleteLater()

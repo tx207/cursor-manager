@@ -563,3 +563,262 @@ class LinuxBackend:
 
     def idle_supported(self) -> bool:
         return shutil.which("xprintidle") is not None
+
+
+# ---------------------------------------------------------------------------
+# Legacy module-level API used by the release UI (restored from v1.0.1).
+# Backend-backed calls delegate lazily through platform_factory to avoid an
+# import cycle at module load time.
+# ---------------------------------------------------------------------------
+HOME = Path.home()
+
+GNOME_MEDIA_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+GNOME_CUSTOM_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+GNOME_CUSTOM_SLOT = f"{GNOME_CUSTOM_BASE}/cursor-shuffle-random/"
+IPC_SERVER_NAME = f"cursor-shuffle-{getpass.getuser()}"
+
+_DCONF_GIO_MODULE_PATHS = (
+    "/app/lib/gio/modules/libdconfsettings.so",
+    "/app/lib/x86_64-linux-gnu/gio/modules/libdconfsettings.so",
+    "/app/lib/aarch64-linux-gnu/gio/modules/libdconfsettings.so",
+)
+
+
+def _flatpak_dconf_module_available() -> bool:
+    return any(Path(p).is_file() for p in _DCONF_GIO_MODULE_PATHS)
+
+
+def run(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
+    env = os.environ.copy()
+    if IS_FLATPAK and args:
+        exe = Path(args[0]).name
+        if exe == "gsettings":
+            env["GSETTINGS_BACKEND"] = "dconf"
+            env["XDG_CONFIG_HOME"] = str(HOME / ".config")
+            if not _flatpak_dconf_module_available():
+                return False, tr("msg_flatpak_dconf_missing")
+        elif exe == "dconf":
+            # Reads/writes the host dconf database mounted at ~/.config/dconf.
+            env["XDG_CONFIG_HOME"] = str(HOME / ".config")
+    try:
+        p = subprocess.run(args, text=True, capture_output=True, timeout=timeout, env=env)
+        return p.returncode == 0, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
+
+def update_ini_section(target: Path, section_header: str, updates: dict[str, str]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = target.read_text(errors="replace").splitlines() if target.exists() else []
+    if section_header not in lines:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(section_header)
+
+    i = lines.index(section_header) + 1
+    keys_prefix = tuple(f"{k}=" for k in updates)
+    while i < len(lines) and not lines[i].startswith("["):
+        if lines[i].startswith(keys_prefix):
+            lines.pop(i)
+        else:
+            i += 1
+    lines[i:i] = [f"{k}={v}" for k, v in updates.items()]
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def is_flatpak_override_supported() -> bool:
+    return (not IS_FLATPAK) and bool(shutil.which("flatpak"))
+
+
+def is_flatpak_cursor_override_enabled() -> bool:
+    if not is_flatpak_override_supported():
+        return False
+    ok, out = run(["flatpak", "override", "--user", "--show"], timeout=3.0)
+    if not ok:
+        return False
+    return "xdg-data/icons:ro" in out or "~/.icons:ro" in out
+
+
+def set_flatpak_cursor_override(enabled: bool) -> tuple[bool, str]:
+    if not is_flatpak_override_supported():
+        return False, tr("flatpak_cli_missing")
+    if enabled:
+        ok, out = run(
+            [
+                "flatpak",
+                "override",
+                "--user",
+                "--filesystem=~/.icons:ro",
+                "--filesystem=xdg-data/icons:ro",
+                "--filesystem=xdg-config/gtk-3.0:ro",
+                "--filesystem=xdg-config/gtk-4.0:ro",
+            ],
+            timeout=5.0,
+        )
+        return ok, tr("flatpak_override_granted") if ok else out
+    else:
+        ok, out = run(
+            [
+                "flatpak",
+                "override",
+                "--user",
+                "--nofilesystem=~/.icons",
+                "--nofilesystem=xdg-data/icons",
+                "--nofilesystem=xdg-config/gtk-3.0",
+                "--nofilesystem=xdg-config/gtk-4.0",
+            ],
+            timeout=5.0,
+        )
+        return ok, tr("flatpak_override_revoked") if ok else out
+
+
+def is_gnome_shortcut_registered() -> bool:
+    if not shutil.which("gsettings"):
+        return False
+    ok, raw = run(["gsettings", "get", GNOME_MEDIA_SCHEMA, "custom-keybindings"], timeout=2.0)
+    if not ok:
+        return False
+    return GNOME_CUSTOM_SLOT in raw
+
+
+def _backend():
+    """Return the active platform backend (lazy: avoids an import cycle)."""
+    from .platform_factory import get_backend
+
+    return get_backend()
+
+
+def apply_theme(theme_id: str, size: int) -> tuple[bool, list[str]]:
+    return _backend().apply_theme(theme_id, size)
+
+
+def build_cli_command(args: str, entry_script: str | None = None) -> str:
+    return _backend().build_cli_command(args, entry_script)
+
+
+def can_listen_global_mouse_clicks() -> tuple[bool, str]:
+    return _backend().can_listen_global_mouse_clicks()
+
+
+def detect_gnome_tray_support() -> tuple[bool, str]:
+    return _backend().detect_tray_support()
+
+
+def is_autostart_enabled() -> bool:
+    return _backend().is_autostart_enabled()
+
+
+def set_autostart_enabled(enabled: bool, entry_script: Path | None = None) -> tuple[bool, str]:
+    return _backend().set_autostart_enabled(enabled, entry_script)
+
+
+def is_desktop_launcher_installed() -> bool:
+    return _backend().is_desktop_launcher_installed()
+
+
+def set_desktop_launcher_installed(enabled: bool, entry_script: Path | None = None) -> tuple[bool, str]:
+    return _backend().set_desktop_launcher_installed(enabled, entry_script)
+
+
+def session_display_info() -> tuple[str, str]:
+    return _backend().session_display_info()
+
+
+def register_gnome_custom_shortcut(
+    accel: str = "<Primary><Alt>r", entry_script: Path | None = None
+) -> tuple[bool, str]:
+    return _backend().set_global_shortcut(accel, entry_script)
+
+
+def unregister_gnome_custom_shortcut() -> tuple[bool, str]:
+    return _backend().remove_global_shortcut()
+
+
+class GlobalMouseClickListener:
+    """Polls X11 pointer button mask via libX11 to detect global mouse clicks."""
+
+    _BUTTON_MASK = 0x100 | 0x200 | 0x400  # Button1Mask | Button2Mask | Button3Mask
+
+    def __init__(self, on_click) -> None:
+        self._on_click = on_click
+        self._stop_event = None
+        self._thread = None
+
+    def start(self) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        from .platform_factory import get_backend
+
+        ok, _ = get_backend().can_listen_global_mouse_clicks()
+        if not ok:
+            return False
+        import threading
+
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.3)
+        self._thread = None
+        self._stop_event = None
+
+    def _run(self) -> None:
+        import ctypes
+
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XQueryPointer.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        except Exception:
+            return
+
+        display = x11.XOpenDisplay(None)
+        if not display:
+            return
+
+        root = x11.XDefaultRootWindow(display)
+        root_ret = ctypes.c_ulong()
+        child_ret = ctypes.c_ulong()
+        rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        mask = ctypes.c_uint()
+        prev_pressed = 0
+
+        try:
+            while self._stop_event is not None and not self._stop_event.is_set():
+                if x11.XQueryPointer(
+                    display,
+                    root,
+                    ctypes.byref(root_ret),
+                    ctypes.byref(child_ret),
+                    ctypes.byref(rx),
+                    ctypes.byref(ry),
+                    ctypes.byref(wx),
+                    ctypes.byref(wy),
+                    ctypes.byref(mask),
+                ):
+                    pressed = mask.value & self._BUTTON_MASK
+                    if pressed and not prev_pressed:
+                        self._on_click()
+                    prev_pressed = pressed
+                self._stop_event.wait(0.025)
+        finally:
+            x11.XCloseDisplay(display)
