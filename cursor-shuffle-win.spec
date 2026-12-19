@@ -61,7 +61,7 @@ a = Analysis(
         'PySide6.QtXml',
         'PySide6.QtTest',
         'PySide6.QtDBus',
-        # Linux-only runtime integration (never selected on Windows).
+        # Linux-only runtime integration (imported lazily in LinuxBackend.apply_theme).
         'cursor_shuffle.gnome_cursor_theme',
     ],
     noarchive=False,

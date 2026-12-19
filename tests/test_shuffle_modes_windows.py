@@ -1145,5 +1145,62 @@ class TestBlzGuideAndVersion(unittest.TestCase):
         dialog.close()
         dialog.deleteLater()
 
+
+class WindowsPackagingTests(unittest.TestCase):
+    def test_windows_spec_excludes_do_not_break_startup_imports(self) -> None:
+        import ast
+
+        spec_path = ROOT / "cursor-shuffle-win.spec"
+        tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))
+        excludes: list[str] | None = None
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "Analysis"
+            ):
+                for kw in node.keywords:
+                    if kw.arg == "excludes":
+                        excludes = ast.literal_eval(kw.value)
+                        break
+        self.assertIsNotNone(excludes, "excludes list not found in cursor-shuffle-win.spec")
+        assert excludes is not None
+        self.assertIn("cursor_shuffle.gnome_cursor_theme", excludes)
+        # xcursor is cross-platform (theme scanning/resolution + Windows CUR/ANI dispatch).
+        self.assertNotIn("cursor_shuffle.xcursor", excludes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env["LOCALAPPDATA"] = str(Path(tmp) / "Local")
+            env["APPDATA"] = str(Path(tmp) / "Roaming")
+            probe = (
+                "import sys; "
+                f"sys.path.insert(0, {str(ROOT)!r}); "
+                "import PySide6.QtWidgets; "
+                "sys.platform = 'win32'; "
+                f"excludes = {excludes!r}; "
+                "sys.modules.update({name: None for name in excludes}); "
+                "import cursor_shuffle.platform_backend; "
+                "import cursor_shuffle.ui; "
+                "import cursor_shuffle.app; "
+                "from cursor_shuffle.platform_factory import get_backend, reset_backend_for_testing; "
+                "reset_backend_for_testing(); "
+                "assert type(get_backend()).__name__ == 'WindowsBackend'"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Windows-mode startup import failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,198 +2,268 @@
 
 # Cursor Shuffle
 
-**Manage, preview and *shuffle* Xcursor themes on Linux — with native Windows cursor (.cur/.ani) import built right into the app.**
+**Manage, live-preview, mix, and automatically rotate mouse cursors on Linux and Windows — with native `.cur`/`.ani` import on Windows and `win2xcur` conversion on Linux.**
 
 [![Release](https://img.shields.io/github/v/release/tx207/cursor-shuffle?style=flat-square&color=3584e4)](https://github.com/tx207/cursor-shuffle/releases)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-brightgreen?style=flat-square&logo=linux)](https://github.com/tx207/cursor-shuffle)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-brightgreen?style=flat-square)](https://github.com/tx207/cursor-shuffle)
 [![PySide6](https://img.shields.io/badge/PySide6-Qt6-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
+[![UI Language](https://img.shields.io/badge/i18n-EN%20%7C%20VI-informational?style=flat-square)](https://github.com/tx207/cursor-shuffle)
 
-![Cursor Shuffle main window with separately downloaded BLZ cursor themes](assets/show_case.gif)
+**[⬇️ Download Latest](https://github.com/tx207/cursor-shuffle/releases/latest)** · **[⚡ Quick Start](#-quick-start)** · **[✨ Features](#-features)** · **[⌨️ CLI](#%EF%B8%8F-shortcuts--cli)** · **[❓ FAQ](#-faq--troubleshooting)** · **[📄 License](#-license--third-party-credits)**
 
-*Demo — theme library, live cursor previews and the main actions.*
+![Cursor Shuffle demo: theme library, live cursor previews, and app actions](assets/show_case.gif)
 
-**Themes shown are not bundled.** To use the BLZ cursors shown here, download a pack from [BLZ’s Ko-fi Shop](https://ko-fi.com/blz_404/shop), then choose **Import cursor ZIP…** in the library.
+*Live demo: theme library, animated cursor previews, hotspot view, and one-click actions.*
 
 </div>
 
-## 🧭 Quick Summary
+> **Independent project notice — Not affiliated with BLZ**
+>
+> Cursor Shuffle is an independent open-source application developed and maintained solely by **`tx207`**. I am **not BLZ (`BLZ_部落長`)**, and this project is **not created, owned, endorsed, sponsored, or maintained by BLZ** or any other cursor creator.
+>
+> **No cursor packs are bundled, hosted, sold, or redistributed** in this repository or its releases. The cursor artwork visible in the demo and screenshots is strictly third-party example artwork belonging to BLZ (see [Third-Party Credits](#-license--third-party-credits)). Cursor Shuffle works with any compatible Xcursor or Windows `.cur`/`.ani` pack from any source.
 
-> **Free, open-source mouse cursor theme manager and automatic shuffler for Linux and Windows** — preview, import, organize and rotate cursor themes automatically.
+<div align="center">
 
-| Key fact | Details |
+### 🎨 Get Pixel-Art Cursor Packs by 部落長 _BLZ_
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Download%20BLZ%20Packs-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/blz_404/shop)
+[![X](https://img.shields.io/badge/X-%40BLZ__pixel-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/BLZ_pixel)
+[![Pixiv](https://img.shields.io/badge/Pixiv-5180178-0096FA?style=for-the-badge)](https://www.pixiv.net/users/5180178)
+[![VSThemes](https://img.shields.io/badge/VSThemes-BLZ%20Mirror-4F46E5?style=for-the-badge)](https://vsthemes.org/en/user/BLZ/)
+
+<sub>
+  <strong>Official:</strong> <a href="https://ko-fi.com/blz_404/shop">Ko-fi Shop</a> · <a href="https://x.com/BLZ_pixel">X (@BLZ_pixel)</a> · <a href="https://x.com/BLZ61486144">X (backup)</a> · <a href="https://www.pixiv.net/users/5180178">Pixiv</a>
+  &nbsp;|&nbsp;
+  <strong>Third-party mirror:</strong> <a href="https://vsthemes.org/en/user/BLZ/">VSThemes</a>
+  <br />
+  <em>Cursor Shuffle is an independent GPL-3.0 tool and is not affiliated with 部落長 _BLZ_. Please support the artist directly.</em>
+</sub>
+
+</div>
+
+### Screenshots
+
+| Theme library | Automation settings |
 |---|---|
-| **Best for** | An automatic cursor changer, animated previews, or a different pack per pointer role |
-| **Platforms** | Linux — GNOME, KDE, XFCE, Hyprland · Windows — Registry + Win32 integration |
-| **Cursor formats** | Xcursor themes and Windows `.cur`/`.ani` packs (native on Windows; `win2xcur` conversion on Linux) |
-| **Automation** | One Shuffle Bag mechanism with six triggers: interval, press count, startup, scheduled times, per-role, idle |
-| **Customization** | Pin a pack to pointer, text, wait, resize and other roles while shuffling the rest |
-| **Bundled themes** | **None** — import your own packs or use the BLZ channels below |
-| **License** | GPL-3.0-only |
+| ![Cursor Shuffle theme library showing installed themes and live cursor previews](assets/screenshot-main.png) | ![Cursor Shuffle automation settings showing shuffle triggers and timing options](assets/screenshot-automation.png) |
 
-It is a desktop utility, not a cursor-pack download service.
+*Linux desktop interface shown. Cursor packs shown in the UI are user-imported third-party examples and are not included with Cursor Shuffle.*
 
-## 🎯 Quick Start
+</div>
 
-**Windows**
-- **Installer (recommended):** `Cursor_Shuffle_Setup_<version>_x64.exe` from the [latest release](https://github.com/tx207/cursor-shuffle/releases/latest) — per-user install to `%LOCALAPPDATA%\Cursor Shuffle`, Start Menu shortcut, optional desktop shortcut & autostart.
-- **Portable:** `Cursor_Shuffle_Portable_<version>_x64.zip` — extract anywhere and run `cursor-shuffle.exe`; no admin rights required.
+---
 
-**Linux (AppImage)** — download the latest AppImage from the [latest release](https://github.com/tx207/cursor-shuffle/releases/latest), then:
+## ✨ Features
+
+| Feature | Summary |
+|---|---|
+| **Cross-platform import** | Import Xcursor themes on Linux and `.cur`/`.ani` packs (ZIP, folder, or single file) natively on Windows or via `win2xcur` on Linux |
+| **Mix & match across packs** | Combine roles from different installed themes — e.g., pointer from Pack A, text beam from Pack B, wait cursor from Pack C |
+| **Pin any of 15 cursor roles** | Lock your preferred pointer, wait, link, or resize cursor so shuffling never overrides it |
+| **Smart automatic rotation** | 6 configurable triggers + a **Shuffle Bag** that rotates without repeats |
+| **Live animated previews** | Preview animated frames and exact click hotspots before applying any theme |
+| **Portable, scriptable & bilingual** | No-admin Windows Portable ZIP, Linux AppImage, CLI with JSON `--status`, ZIP backup/restore, and English / Vietnamese UI |
+
+### Windows `.cur`/`.ani` & Linux Xcursor Import
+Open **Import** → **Windows cursors (.cur / .ani)** and select a **ZIP archive**, an **extracted folder** (with or without `install.inf`), or a **single `.cur`/`.ani` file**.
+
+- **Role detection:** Reads `install.inf` automatically, or infers roles from filenames (`Arrow.cur`, `Wait.ani`, `Hand.cur`, etc.).
+- **Windows:** Writes `.cur`/`.ani` paths directly to `HKCU\Control Panel\Cursors` with native DPI scaling — no `win2xcur` required.
+- **Linux:** Imports Xcursor themes natively, and converts `.cur`/`.ani` packs to Xcursor via `win2xcur` (showing setup guidance if missing).
+- **Safe extraction:** Built-in path-traversal protection for ZIP/TAR archives (`archive_safe.py`).
+
+### Theme Mixing & Role Pinning
+Every theme is mapped to **15 canonical cursor roles** (normal pointer, text beam, wait/busy, hand/link, resize arrows, etc.):
+
+- **Per-function randomization (`Randomize each cursor function separately`):** Pulls each eligible role independently from your enabled pool to generate a mixed theme on every shuffle.
+  - Adjust the **eligible role share** (`10–100%`). Unselected roles retain the current base theme.
+  - Enable **never reuse the previous mix's source** to avoid repeating the immediately prior source pack when alternatives exist.
+- **Pin a fixed cursor per role (`Automation ▸ Pin a fixed cursor per role`):** Lock any of the 15 roles to a specific pack. Changes apply immediately, and pinned roles always take precedence over whole-theme and per-role shuffling.
+- **Conflict detection:** Automatically flags overlapping rules in the UI (e.g., per-role mode + pinned roles, very short interval + low request count, or idle + timer with cooldown handling to prevent double-firing).
+
+### Automatic Rotation & Triggers
+Automation separates **when** a switch happens from **what** changes:
+
+- **Whole-theme mode (Shuffle Bag):** Cycles through every enabled theme once without repetition, then reshuffles the pool when exhausted.
+- **Per-role mode:** Generates a freshly mixed theme across multiple source packs on each trigger.
+
+| Trigger | CLI ID | Behavior | Tuning |
+|---|---|---|---|
+| **Time interval** | `timer` | Rotates every *N* minutes | Interval (min), reset on manual shuffle |
+| **After *N* requests** | `clicks` | Rotates after *N* shuffle requests (button, hotkey, CLI) | Requests per rotation (`1–100`) |
+| **On startup** | `startup` | Rotates once after launch | Delay (`0–60 s`) |
+| **Scheduled times** | `schedule` | Rotates at specific clock times | `HH:MM` list (e.g. `08:00,18:00`) |
+| **Per cursor function** | `per_role` | Mixes individual roles across enabled packs | Eligible share (`10–100%`), avoid previous source |
+| **When idle** | `idle` | Rotates after *N* minutes of inactivity | Idle threshold (`1–480 min`) |
+
+> **Wayland note:** Wayland blocks global mouse-click monitoring, so `clicks` counts *shuffle requests* (button, hotkey, or CLI) to keep behavior identical on Wayland and X11.
+
+### Live Previews, Backups & Localization
+- **Async live previews** with animation playback, hotspot overlay, and LRU caching.
+- **Portable ZIP backup & restore** storing a manifest, imported themes, and settings. *(Backups preserve each OS's stored format and do not convert between Windows and Linux.)*
+- **Bilingual UI:** Full English (`en`) and Vietnamese (`vi`) translations.
+
+---
+
+## ⚡ Quick Start
+
+### Windows
+- **Installer (recommended):** Download `Cursor_Shuffle_Setup_<version>_x64.exe` from the [latest release](https://github.com/tx207/cursor-shuffle/releases/latest) — per-user install to `%LOCALAPPDATA%\Cursor Shuffle` with Start Menu shortcut and optional desktop shortcut / autostart.
+- **Portable (no admin required):** Download `Cursor_Shuffle_Portable_<version>_x64.zip`, extract anywhere, and run `cursor-shuffle.exe`.
+
+### Linux (AppImage)
+Download `Cursor_Shuffle-<version>-x86_64.AppImage` from the [latest release](https://github.com/tx207/cursor-shuffle/releases/latest), then:
 
 ```bash
-chmod +x /path/to/downloaded.AppImage
-/path/to/downloaded.AppImage
+chmod +x /path/to/Cursor_Shuffle-<version>-x86_64.AppImage
+/path/to/Cursor_Shuffle-<version>-x86_64.AppImage
 ```
 
-First run installs a `.desktop` entry into `~/.local/share/applications` so it appears in the App Grid.
+The first launch registers a `.desktop` entry under `~/.local/share/applications` so it appears in your app launcher.
 
-**From source**
+### Run from Source
 
 ```bash
-git clone https://github.com/tx207/cursor-shuffle.git
+# Linux
+git clone [https://github.com/tx207/cursor-shuffle.git](https://github.com/tx207/cursor-shuffle.git)
 cd cursor-shuffle
-./run.sh    # Linux: creates .venv, installs PySide6, launches the app
+./run.sh    # creates .venv, installs PySide6, and launches the app
 ```
 
 ```powershell
 # Windows (PowerShell)
+git clone [https://github.com/tx207/cursor-shuffle.git](https://github.com/tx207/cursor-shuffle.git)
+cd cursor-shuffle
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe main.py
 ```
 
-> **No bundled cursor packs** — on first launch use **Download BLZ cursor packs…** in the library to add sets from the official BLZ channels, or import Windows `.cur`/`.ani` packs.
+---
 
-**Data locations**
+## 📦 Adding Cursor Packs
 
-```
-Windows  %APPDATA%\cursor-shuffle\              settings.json, backups
-         %LOCALAPPDATA%\cursor-shuffle\themes\  imported cursor themes
-         %LOCALAPPDATA%\cursor-shuffle\cache\   cache files
-Linux    ~/.config/cursor-shuffle/              settings.json, cursor-originals/
-         ${XDG_DATA_HOME:-~/.local/share}/icons/<Theme>/  user Xcursor themes
-         ~/.cache/cursor-shuffle/               cache
-```
+Cursor Shuffle does **not** include any cursor themes. Bring your own compatible packs from any creator, open-source repo, gallery, or custom design:
 
-On Flatpak, cursor themes use the app's private `XDG_DATA_HOME/icons/` directory.
+- **Windows cursor packs (`.cur` / `.ani`):** ZIP archive, extracted folder (with or without `install.inf`), or a single `.cur`/`.ani` file.
+- **Linux Xcursor themes:** Standard theme archive or folder containing `index.theme` + `cursors/`. *(You can also place them in your icons directory manually and press **Refresh**.)*
+
+**To import a pack:**
+1. Download any compatible Xcursor or `.cur`/`.ani` cursor pack.
+2. Open Cursor Shuffle and select **Import cursor ZIP…** (or pick a folder / single file under **Import**).
+   - **Windows:** imports `.cur`/`.ani` natively.
+   - **Linux:** imports Xcursor natively; converts `.cur`/`.ani` via `win2xcur`.
+
+*(The app also includes a convenience shortcut under **Quick add cursor themes → BLZ · Ko-fi** pointing to the third-party creator whose packs appear in the screenshots; please follow each creator's own license and attribution terms.)*
 
 ---
 
-## 📥 BLZ Cursor Packs — Where to Download
+## 💻 Platform Compatibility
 
-The app ships **without themes**. Use **Quick add cursor themes → BLZ · Ko-fi** in the library to browse BLZ’s shop, then use **Import cursor ZIP…** to add the downloaded Windows cursor pack. For other formats, use the **Import** menu. **Windows imports `.cur`/`.ani` natively; Linux converts them to Xcursor through `win2xcur`.**
-
-[![Support BLZ on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20BLZ-FF5E5B?logo=kofi&style=for-the-badge)](https://ko-fi.com/blz_404)
-[![Browse BLZ's Ko-fi Shop](https://img.shields.io/badge/Ko--fi%20Shop-Cursor%20Packs-FF5E5B?logo=kofi&style=for-the-badge)](https://ko-fi.com/blz_404/shop)
-
-- **BLZ Ko-fi:** <https://ko-fi.com/blz_404> · **Shop:** <https://ko-fi.com/blz_404/shop> — support BLZ directly on Ko-fi or browse purchasable cursor packs. When sharing or crediting a pack, also link to its original post on [X](https://x.com/BLZ_pixel) or [Pixiv](https://www.pixiv.net/users/5180178).
-
-**Official BLZ channels**
-
-- **X (Twitter):** [x.com/BLZ_pixel](https://x.com/BLZ_pixel) — BLZ's side account for pixel art and cursor sets; the canonical address to DM for permission and to link credit for packs you use.
-- **Pixiv:** [pixiv.net/users/5180178](https://www.pixiv.net/users/5180178) — the `BLZ_部落長` page, an archive of cursor sets with previews and original download links.
-
-**Third-party aggregators (unofficial)**
-
-- **VSThemes:** [vsthemes.org/en/cursors/anime/72070-vivian-zzz.html](https://vsthemes.org/en/cursors/anime/72070-vivian-zzz.html) — example community listing; use it to discover packs, but credit the original posts on X or Pixiv.
-
----
-
-## ✨ Highlights
-
-| Feature | Description |
-|---|---|
-| **One random mechanism + 6 triggers** | Shuffle Bag (draw without repetition) fires on: timer, N presses, startup, scheduled times, per-role, idle |
-| **Pin per cursor role** | Fix a specific pack for pointer, text, wait, resize, etc. |
-| **Windows `.cur`/`.ani` import** | ZIP/folder → native CUR/ANI + Registry on Windows; Xcursor conversion via `win2xcur` on Linux |
-| **Live previews** | Hover a tile to try the exact cursor (hotspot + animation) |
-| **Cross-platform** | Linux: GNOME/KDE/XFCE/Hyprland · Windows: Registry + Win32 APIs |
-| **Backup & restore** | Portable ZIP with themes + settings; no automatic cross-OS format conversion |
-| **System tray & hotkeys** | Global shortcut (`Ctrl+Alt+R`), autostart, single-instance |
-
----
-
-## 🎲 One Random Mechanism — Six Trigger Situations
-
-There is exactly **one** random mechanism: the **Shuffle Bag** — every theme in the pool is used once in random order before reshuffling. You choose which situation fires it:
-
-| Situation | How it works | Tuning |
+| Capability | Linux | Windows |
 |---|---|---|
-| **Time interval** | Rotates every N minutes | Interval (min), reset on manual |
-| **After N presses** | Rotates after N Shuffle presses | Presses per rotation (1–100) |
-| **On startup** | Rotates once after launch | Delay (0–60 s) |
-| **Scheduled times** | Rotates at specific clock times | `HH:MM` list (e.g. `08:00,18:00`) |
-| **Per cursor function** | Each role drawn independently | % roles randomised (10–100%) |
-| **When idle** | Rotates after N minutes idle | Idle threshold (1–480 min) |
-
-**Conflicts flagged in UI:** per-role + pinned cursors, very short interval + low press count, idle + timer (auto-cooldown prevents double-fire).
-
-> Wayland blocks system-wide click tracking, so "After N presses" counts *shuffle requests* (button, hotkey, CLI) — consistent on both Wayland and X11.
-
----
-
-## 📌 Pin a Fixed Cursor Per Role
-
-In **Automation ▸ Pin a fixed cursor per role**, choose one pack for each of the 15 canonical roles. That role *always* uses that pack's cursor, regardless of shuffle; changes apply instantly.
-
----
-
-## 🪟 Windows Cursor Import — No Manual Conversion
-
-1. Open **Import** and look under **Windows cursors (.cur / .ani)**.
-2. Choose a ZIP pack, a folder (either can contain `install.inf`), or a single `.cur` / `.ani` file.
-3. Roles are read from `install.inf` (or inferred from filenames like `Arrow.cur`, `Wait.ani`, `Hand.cur`) and installed to the Windows Registry (`HKCU\Control Panel\Cursors`).
-
-- **Windows:** no `win2xcur` needed — `.cur`/`.ani` paths are written directly to the Registry; Windows handles DPI scaling.
-- **Linux:** CUR/ANI files are converted with `win2xcur`, with setup guidance if it is missing.
-- **Backups:** Use the separate **Backup** menu to create or restore a ZIP. It preserves stored formats; it does not convert backups between Windows and Linux.
+| **Desktop integration** | GNOME (incl. `cursors_scalable` for GNOME Shell), KDE, XFCE, Hyprland via `gsettings`/`dconf`/GTK/KDE/Hyprland | Registry (`HKCU\Control Panel\Cursors`) + Win32 integration |
+| **Display server** | X11 & Wayland (request-based `clicks` trigger on both) | Native desktop |
+| **Pack formats** | Xcursor natively; `.cur`/`.ani` converted via `win2xcur` | `.cur`/`.ani` natively (no conversion needed) |
+| **Packaging** | AppImage (`zstd`, FUSE 3 runtime) · Source (`./run.sh`) · Flatpak-aware paths | NSIS installer (per-user) · Portable ZIP (no admin) · Source |
+| **Global hotkey** | GNOME (enable in Automation tab) + `Ctrl+Alt+R` | Win32 hotkeys + `Ctrl+Alt+R` |
+| **CLI & tray** | Full CLI + JSON `--status` + tray | Full CLI + JSON `--status` + tray |
 
 ---
 
 ## ⌨️ Shortcuts & CLI
 
-| Action | How |
-|---|---|
-| Shuffle now | *Shuffle now* button, `Ctrl+Alt+R`, tray, `cursor-shuffle --random` |
-| Force shuffle (ignore counter) | `cursor-shuffle --shuffle-force` |
-| Set triggers | `cursor-shuffle --set-triggers timer,clicks` (ids: `timer`, `clicks`, `startup`, `schedule`, `per_role`, `idle`) |
-| Apply theme by ID | `cursor-shuffle --apply <theme-id>` |
-| Set cursor size | `cursor-shuffle --size 32` |
-| Show status (JSON) | `cursor-shuffle --status` |
-| Run in background | `cursor-shuffle --background` |
-| Global hotkey (GNOME) | Enable on Automation tab |
+Cursor Shuffle is **single-instance**: launching it again focuses the existing window.
 
-Single-instance: invoking `cursor-shuffle` again raises the existing window.
+| Action | Shortcut / Command |
+|---|---|
+| Shuffle now | *Shuffle now* button · `Ctrl+Alt+R` · Tray · `cursor-shuffle --random` |
+| Force shuffle (ignore counter) | `cursor-shuffle --shuffle-force` |
+| Set active triggers | `cursor-shuffle --set-triggers timer,clicks` *(IDs: `timer`, `clicks`, `startup`, `schedule`, `per_role`, `idle`)* |
+| Apply a specific theme | `cursor-shuffle --apply <theme-id>` |
+| Set cursor size | `cursor-shuffle --size 32` |
+| Print status as JSON | `cursor-shuffle --status` |
+| Launch in background | `cursor-shuffle --background` |
+| Print version (no Qt load) | `cursor-shuffle --version` |
+
+> On GNOME, enable the global hotkey directly inside the **Automation** tab.
 
 ---
 
-## 🛠️ Development & Packaging
+## 🗂️ Data Locations
+
+```text
+Windows  %APPDATA%\cursor-shuffle\                        settings.json, backups
+         %LOCALAPPDATA%\cursor-shuffle\themes\            imported cursor themes
+         %LOCALAPPDATA%\cursor-shuffle\cache\             cache files
+
+Linux    ~/.config/cursor-shuffle/                        settings.json, cursor-originals/
+         ${XDG_DATA_HOME:-~/.local/share}/icons/<Theme>/  user Xcursor themes
+         ~/.cache/cursor-shuffle/                         cache
+```
+
+On Flatpak, cursor themes are stored in the app's private `XDG_DATA_HOME/icons/` directory.
+
+---
+
+## ❓ FAQ & Troubleshooting
+
+**Are you BLZ, or is Cursor Shuffle affiliated with BLZ?**
+No. Cursor Shuffle is an independent, unofficial open-source project (**GPL-3.0-only**) created by **`tx207`**. I am not BLZ, I do not sell or redistribute any BLZ packs, and all rights to the example cursors visible in screenshots remain solely with BLZ.
+
+**Does Cursor Shuffle bundle any cursor themes?**
+No. The app ships with zero themes. Import any compatible Xcursor or Windows `.cur`/`.ani` pack via **Import**.
+
+**Can I use Windows `.cur`/`.ani` cursors on Linux?**
+Yes. Import the ZIP, folder, or individual files; Cursor Shuffle converts them to Xcursor via `win2xcur` and displays setup guidance if it is not yet installed.
+
+**Does it require admin rights on Windows?**
+No. Use `Cursor_Shuffle_Portable_<version>_x64.zip` or the per-user installer (`%LOCALAPPDATA%\Cursor Shuffle`).
+
+**Can I restore a backup ZIP across Windows and Linux?**
+No. Backups preserve each OS's stored format and do not convert between `.cur`/`.ani` and Xcursor. To reuse a Windows pack on Linux, import the original `.cur`/`.ani` pack directly.
+
+**Why doesn't "After *N* requests" count regular mouse clicks on Wayland?**
+Wayland blocks global click monitoring, so the trigger tracks *shuffle requests* (button, hotkey, CLI) for consistent behavior across Wayland and X11.
+
+### Troubleshooting
+
+| Issue | Fix |
+|---|---|
+| **Cursor doesn't update in some apps** | Restart the affected apps (Flatpak/XWayland on Linux; Explorer on Windows) |
+| **No tray icon on GNOME** | Enable the *App Indicator* extension, or choose "Minimize to Dock" close behavior |
+| **Windows import fails** | Confirm `.cur`/`.ani` files are valid and inspect `install.inf` |
+| **Manually copied theme missing** | Verify the folder contains `index.theme` + `cursors/`, then click **Refresh** |
+
+---
+
+## 🛠️ Development, Packaging & Architecture
 
 ```bash
-# Tests (headless Qt)
+# Run tests (headless Qt)
 QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q
 
 # Linux: build AppImage
 pip install pyinstaller
 ./build-appimage.sh        # -> Cursor_Shuffle-<version>-x86_64.AppImage
 
-# Windows: build installer (on Windows or in CI)
+# Windows: build NSIS installer + Portable ZIP
 .venv\Scripts\pip.exe install pyinstaller pillow
 .venv\Scripts\python.exe -m PyInstaller cursor-shuffle-win.spec
 .\build-windows.ps1        # -> Setup exe + Portable ZIP
 ```
 
-**CI/CD:** GitHub Actions builds both platforms on tag push (`v*`):
-- `ubuntu-latest` → AppImage (zstd compressed, FUSE 3 runtime)
+**CI/CD:** Pushing a `v*` tag triggers GitHub Actions to build:
+- `ubuntu-latest` → AppImage (`zstd` compressed, FUSE 3 runtime)
 - `windows-latest` → NSIS installer + Portable ZIP
 
----
+<details>
+<summary><strong>Project Architecture</strong></summary>
 
-## 📦 Compact Architecture
-
-```
+```text
 main.py                     thin entrypoint (--version needs no Qt)
 cursor_shuffle/
 ├── app.py                  CLI + GUI bootstrap (lazy Qt imports)
@@ -214,25 +284,26 @@ cursor_shuffle/
 └── i18n.py                 translation (vi/en)
 ```
 
+</details>
+
 ---
 
-## ❓ Troubleshooting
+## 📄 License & Third-Party Credits
 
-| Issue | Fix |
+**Code license:** **GPL-3.0-only** — see [LICENSE](LICENSE).
+
+**Third-party demo artwork:** All cursor packs visible in the demo GIF and screenshots belong exclusively to their creator, **BLZ (`BLZ_部落長`)**, and are **not** included in this repository or covered by the GPL-3.0 license. Cursor Shuffle (`tx207`) has **no affiliation, partnership, or ownership** over those assets:
+
+| Channel | Link |
 |---|---|
-| **Cursor doesn't change in some windows** | Close/reopen affected apps (Flatpak/XWayland on Linux; Explorer on Windows) |
-| **No tray icon on GNOME** | Enable *App Indicator* extension or use "Minimize to Dock" close behavior |
-| **Windows import fails** | Ensure `.cur`/`.ani` files are valid; check `install.inf` format |
-| **Theme not in library** | Needs `index.theme` + `cursors/` folder; press *Refresh* after manual copy |
+| Pixiv (`BLZ_部落長`) | [pixiv.net/users/5180178](https://www.pixiv.net/users/5180178) |
+| X / Twitter (`@BLZ_pixel`) | [x.com/BLZ_pixel](https://x.com/BLZ_pixel) |
+| Ko-fi Shop | [ko-fi.com/blz_404/shop](https://ko-fi.com/blz_404/shop) |
 
----
-
-## 📄 License
-
-GPL-3.0 — see [LICENSE](LICENSE)
+If you are a creator and would like any preview image or credit link updated or removed, please open an issue on this repository.
 
 <div align="center">
 
-⭐ **Star this repo** if Cursor Shuffle makes your desktop feel more alive every day.
+⭐ **Star this repo** if you find Cursor Shuffle useful.
 
 </div>

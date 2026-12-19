@@ -18,7 +18,6 @@ from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QSystemTrayIcon
 
 from . import APP_ID, APP_NAME
-from .gnome_cursor_theme import ensure_scalable_cursor_theme
 from .i18n import tr
 from .xcursor import (
     IS_FLATPAK,
@@ -171,6 +170,8 @@ class LinuxBackend:
                     None,
                 )
                 if theme:
+                    from .gnome_cursor_theme import ensure_scalable_cursor_theme
+
                     compatible, message = ensure_scalable_cursor_theme(
                         Path(theme["path"]),
                         theme_id,
