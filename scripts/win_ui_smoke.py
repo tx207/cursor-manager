@@ -104,6 +104,11 @@ def main() -> int:
     print("backend class :", type(backend).__name__)
     assert type(backend).__name__ == "WindowsBackend", "expected Windows backend"
 
+    # Same bootstrap as app.main(): without Fusion + the app stylesheet the
+    # window renders in Qt's plain default look instead of the real UI.
+    app.setStyle("Fusion")
+    app.setStyleSheet(ui_module.CURSOR_SHUFFLE_STYLESHEET)
+
     window = ui_module.MainWindow(start_hidden=False)
     window.show()
 
