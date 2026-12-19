@@ -11,7 +11,11 @@ from pathlib import Path
 if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
     from cursor_shuffle import APP_NAME, APP_VERSION
 
-    print(f"{APP_NAME} {APP_VERSION}")
+    # Windowed (console=False) builds may have no writable stdout.
+    try:
+        print(f"{APP_NAME} {APP_VERSION}")
+    except (AttributeError, OSError, ValueError):
+        pass
     sys.exit(0)
 
 try:

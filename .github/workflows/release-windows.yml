@@ -80,15 +80,47 @@ jobs:
       - name: Verify build output
         shell: pwsh
         run: |
+          $distList = (Get-ChildItem -Recurse -File dist -Include *.exe, *.zip |
+            ForEach-Object { $_.FullName.Replace("$PWD\", "") }) -join " | "
+          Write-Host "::notice::dist packages: $distList"
+
           $exe = "dist\cursor-shuffle\cursor-shuffle.exe"
-          if (-not (Test-Path $exe)) { Write-Error "Executable not found"; exit 1 }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { Write-Error "Executable --version smoke test failed"; exit $LASTEXITCODE }
+          if (-not (Test-Path $exe)) {
+            Write-Host "::error::Executable not found: $exe"
+            exit 1
+          }
+
+          # Windowed build: redirect stdio and bound the wait so a crash
+          # dialog can never hang the job.
+          $stdout = "version.stdout.log"
+          $stderr = "version.stderr.log"
+          try {
+            $proc = Start-Process -FilePath (Resolve-Path $exe) -ArgumentList "--version" `
+              -PassThru -NoNewWindow `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          } catch {
+            Write-Host "::error::Failed to launch exe: $_"
+            exit 1
+          }
+          if (-not $proc.WaitForExit(60000)) {
+            try { $proc.Kill() } catch {}
+            Write-Host "::error::--version timed out after 60s (possible crash dialog)"
+            exit 1
+          }
+          $code = $proc.ExitCode
+          $out = Get-Content $stdout -Raw -ErrorAction SilentlyContinue
+          $err = Get-Content $stderr -Raw -ErrorAction SilentlyContinue
+          Write-Host "::notice::--version exit=$code stdout=[$out] stderr=[$err]"
+          if ($code -ne 0) {
+            Write-Host "::error::Executable --version smoke test failed with exit code $code"
+            exit $code
+          }
+
           $installer = "dist\Cursor_Shuffle_Setup_${env:BUILD_VERSION}_${env:ARCH}.exe"
           $portable = "dist\Cursor_Shuffle_Portable_${env:BUILD_VERSION}_${env:ARCH}.zip"
-          if (-not (Test-Path $installer)) { Write-Error "Installer not found: $installer"; exit 1 }
-          if (-not (Test-Path $portable)) { Write-Error "Portable ZIP not found: $portable"; exit 1 }
-          Write-Host "Verified installer and portable ZIP for $env:BUILD_VERSION"
+          if (-not (Test-Path $installer)) { Write-Host "::error::Installer not found: $installer"; exit 1 }
+          if (-not (Test-Path $portable)) { Write-Host "::error::Portable ZIP not found: $portable"; exit 1 }
+          Write-Host "::notice::Verified installer and portable ZIP for $($env:BUILD_VERSION)"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
