@@ -1,15 +1,10 @@
 """Windows-mode UI smoke test (headless).
 
 Boots ``MainWindow`` with ``sys.platform`` patched to ``win32`` and a
-simulated (empty) Windows registry, verifies the Windows backend is
-selected, then screenshots every tab to prove the Win UI renders.
-
-Run from the repository root:
+simulated empty registry, verifies the Windows backend, then screenshots
+every tab. Run from the repository root:
 
     QT_QPA_PLATFORM=offscreen python scripts/win_ui_smoke.py [out_dir]
-
-No real Windows machine is required; Win32 ``ctypes.windll`` calls are
-left unavailable so guarded code paths exercise their error branches.
 """
 from __future__ import annotations
 
@@ -52,15 +47,13 @@ cfg_dir.mkdir(parents=True, exist_ok=True)
 
 sys.path.insert(0, str(ROOT))
 
-# Import PySide6 FIRST while the platform is still the real host OS
-# (PySide6 calls os.add_dll_directory when it sees sys.platform == "win32").
+# PySide6 must import under the real platform (it calls os.add_dll_directory
+# on win32); simulate Windows only afterwards, before importing the app.
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-# Simulate the Windows platform BEFORE importing the app.
 sys.platform = "win32"
 
 
-# --- Simulated Windows registry (empty) -------------------------------------
 class _FakeKey:
     def __enter__(self):
         return self

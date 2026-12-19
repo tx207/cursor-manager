@@ -11,8 +11,7 @@ from pathlib import Path
 if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
     from cursor_shuffle import APP_NAME, APP_VERSION
 
-    # Windowed frozen builds can have no writable stdout.  The version smoke
-    # test still succeeds in that case; console builds retain normal output.
+    # Windowed (console=False) builds may have no writable stdout.
     try:
         print(f"{APP_NAME} {APP_VERSION}")
     except (AttributeError, OSError, ValueError):

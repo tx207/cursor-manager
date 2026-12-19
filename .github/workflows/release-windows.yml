@@ -80,9 +80,9 @@ jobs:
       - name: Verify build output
         shell: pwsh
         run: |
-          $distList = (Get-ChildItem -Recurse -File dist -ErrorAction SilentlyContinue |
-            ForEach-Object { "{0}:{1}" -f $_.Length, $_.FullName.Replace("$PWD\", "") }) -join " | "
-          Write-Host "::notice::dist contents: $distList"
+          $distList = (Get-ChildItem -Recurse -File dist -Include *.exe, *.zip |
+            ForEach-Object { $_.FullName.Replace("$PWD\", "") }) -join " | "
+          Write-Host "::notice::dist packages: $distList"
 
           $exe = "dist\cursor-shuffle\cursor-shuffle.exe"
           if (-not (Test-Path $exe)) {
@@ -90,8 +90,8 @@ jobs:
             exit 1
           }
 
-          # Windowed (console=False) build: run with redirected stdio and a
-          # bounded wait so a crash dialog can never hang the job.
+          # Windowed build: redirect stdio and bound the wait so a crash
+          # dialog can never hang the job.
           $stdout = "version.stdout.log"
           $stderr = "version.stderr.log"
           try {
